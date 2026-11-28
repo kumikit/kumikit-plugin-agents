@@ -195,6 +195,8 @@ pub struct Session {
     text: String,
     /// Whether `stream_event` delivered text deltas for the current assistant message.
     streamed_text: bool,
+    /// Whether `stream_event` delivered thinking deltas for the current assistant message.
+    streamed_thinking: bool,
     /// Tool use ids already announced via `ToolStarted`.
     started_tools: HashSet<String>,
     /// Tool use ids already finished via `ToolFinished`.
@@ -308,6 +310,7 @@ impl Session {
             session_id: options.resume,
             text: String::new(),
             streamed_text: false,
+            streamed_thinking: false,
             started_tools: HashSet::new(),
             finished_tools: HashSet::new(),
             tool_order: Vec::new(),
@@ -372,6 +375,7 @@ impl Session {
         self.phase = Phase::Prompting;
         self.text.clear();
         self.streamed_text = false;
+        self.streamed_thinking = false;
         self.started_tools.clear();
         self.finished_tools.clear();
         self.tool_order.clear();
@@ -447,6 +451,7 @@ impl Session {
         }
         self.text.clear();
         self.streamed_text = false;
+        self.streamed_thinking = false;
         vec![Action::Write(
             json!({
                 "type": "user",
@@ -654,7 +659,9 @@ impl Session {
         let ev = &msg["event"];
         match ev["type"].as_str() {
             Some("message_start") => {
+                self.text.clear();
                 self.streamed_text = false;
+                self.streamed_thinking = false;
                 Vec::new()
             }
             Some("content_block_delta") => {
@@ -674,6 +681,7 @@ impl Session {
                         if text.is_empty() {
                             return Vec::new();
                         }
+                        self.streamed_thinking = true;
                         vec![Action::Emit(Event::ReasoningDelta { text })]
                     }
                     _ => Vec::new(),
@@ -709,6 +717,12 @@ impl Session {
                             name,
                             input,
                         }));
+                    }
+                }
+                Some("thinking") if !self.streamed_thinking => {
+                    let text = block["thinking"].as_str().unwrap_or_default().to_owned();
+                    if !text.is_empty() {
+                        out.push(Action::Emit(Event::ReasoningDelta { text }));
                     }
                 }
                 Some("text") if !self.streamed_text => {
@@ -1311,6 +1325,69 @@ mod tests {
                     message: "429 rate limit exceeded".into(),
                 }),
                 Action::Failed("429 rate limit exceeded".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_message_turn_resets_text_and_handles_non_streamed_thinking() {
+        let mut s = Session::new(Options::default());
+        s.start();
+        s.on_line(
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{}}}"#,
+        );
+        s.prompt("check files");
+
+        // First assistant message: non-streamed thinking block + pre-tool narration + tool_use.
+        s.on_line(
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+        );
+        let narr = s.on_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Let me check."}}}"#,
+        );
+        assert_eq!(
+            narr,
+            [Action::Emit(Event::TextDelta {
+                text: "Let me check.".into()
+            })]
+        );
+        let assistant = s.on_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspect a.rs"},{"type":"text","text":"Let me check."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"a.rs"}}]}}"#,
+        );
+        assert_eq!(
+            assistant,
+            [
+                Action::Emit(Event::ReasoningDelta {
+                    text: "Inspect a.rs".into()
+                }),
+                Action::Emit(Event::ToolStarted {
+                    call: "toolu_1".into(),
+                    name: "Read".into(),
+                    input: json!({"path": "a.rs"}),
+                }),
+            ]
+        );
+
+        // Tool completes, then second assistant message emits the final reply.
+        let _ = s.on_line(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}}"#,
+        );
+        s.on_line(
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}}"#,
+        );
+        s.on_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All good."}}}"#,
+        );
+        let done = s.on_line(
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"All good."}"#,
+        );
+        assert_eq!(
+            done,
+            [
+                Action::Emit(Event::TextDone {
+                    text: "All good.".into()
+                }),
+                Action::TurnDone,
             ]
         );
     }
