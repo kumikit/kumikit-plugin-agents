@@ -56,13 +56,21 @@ pub enum Event {
     },
     /// `usage`
     Usage {
-        /// Input tokens.
+        /// Input tokens (including cached).
         input_tokens: u64,
         /// Output tokens.
         output_tokens: u64,
+        /// Portion of `input_tokens` read from cache, when non-zero.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
         /// Reported USD cost, if any.
         cost: Option<f64>,
+        /// Per-model usage breakdown, when Claude Code reports `modelUsage`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<crate::usage::ModelUsage>,
     },
+    /// `usage.limits` (reported via `kumikit:usage/report.emit-limits`).
+    Limits(crate::usage::Limits),
     /// `commands.available`
     CommandsAvailable {
         /// Slash commands advertised by Claude Code (`system/init` or `initialize`).
@@ -201,6 +209,10 @@ pub struct Session {
     pending_commands: Option<Vec<SlashCommand>>,
     /// Whether `LimitReached` has already been emitted for the active turn.
     limit_emitted: bool,
+    /// Account metadata discovered during `initialize`, if any.
+    account: Option<crate::usage::AccountInfo>,
+    /// Latest plan limit windows seen during the session, keyed by window id.
+    limits_windows: HashMap<String, crate::usage::LimitWindow>,
 }
 
 /// Formats a human-readable model label from a Claude Code `initialize` model entry.
@@ -303,7 +315,14 @@ impl Session {
             discovered_models: Vec::new(),
             pending_commands: None,
             limit_emitted: false,
+            account: None,
+            limits_windows: HashMap::new(),
         }
+    }
+
+    /// Account metadata discovered during `initialize`, if any.
+    pub fn account_info(&self) -> Option<&crate::usage::AccountInfo> {
+        self.account.as_ref()
     }
 
     /// Models reported by Claude Code during `initialize`, if any.
@@ -541,26 +560,26 @@ impl Session {
             return Vec::new();
         }
         let info = &msg["rate_limit_info"];
-        if info["status"].as_str() != Some("rejected") {
-            return Vec::new();
+        let mut out = Vec::new();
+        if let Some(window) = crate::usage::parse_rate_limit_window(info) {
+            self.limits_windows.insert(window.id.clone(), window);
+            if let Some(snapshot) =
+                crate::usage::build_limits_snapshot(&self.limits_windows, self.account.as_ref())
+            {
+                out.push(Action::Emit(Event::Limits(snapshot)));
+            }
         }
-        let reset_at = info["resetsAt"]
-            .as_i64()
-            .or_else(|| info["resets_at"].as_i64())
-            .and_then(unix_secs_to_iso)
-            .or_else(|| {
-                info["resetsAt"]
-                    .as_str()
-                    .or_else(|| info["resets_at"].as_str())
-                    .map(str::to_owned)
-            });
-        let message = info["message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Claude Code usage limit reached")
-            .to_owned();
-        self.limit_emitted = true;
-        vec![Action::Emit(Event::LimitReached { reset_at, message })]
+        if info["status"].as_str() == Some("rejected") {
+            let reset_at = crate::usage::parse_reset(info);
+            let message = info["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Claude Code usage limit reached")
+                .to_owned();
+            self.limit_emitted = true;
+            out.push(Action::Emit(Event::LimitReached { reset_at, message }));
+        }
+        out
     }
 
     fn on_control_response(&mut self, msg: &Value) -> Vec<Action> {
@@ -577,6 +596,7 @@ impl Session {
                 return vec![Action::Failed(err)];
             }
             self.discovered_models = extract_models(&resp["response"]);
+            self.account = crate::usage::parse_account_info(&resp["response"]);
             let cmds = extract_slash_commands(&resp["response"]["commands"]);
             if !cmds.is_empty() {
                 self.pending_commands = Some(cmds);
@@ -766,15 +786,33 @@ impl Session {
         }
         let usage = &msg["usage"];
         let cost = msg["total_cost_usd"].as_f64();
-        if usage.is_object() || cost.is_some() {
-            let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0)
-                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
-                + usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-            let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+        let models = crate::usage::parse_model_usage(msg);
+        if usage.is_object() || cost.is_some() || !models.is_empty() {
+            let cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            let input_tokens = if usage.is_object() {
+                usage["input_tokens"].as_u64().unwrap_or(0)
+                    + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    + cache_read
+            } else {
+                models.iter().map(|m| m.input_tokens).sum()
+            };
+            let output_tokens = if usage.is_object() {
+                usage["output_tokens"].as_u64().unwrap_or(0)
+            } else {
+                models.iter().map(|m| m.output_tokens).sum()
+            };
+            let cached_sum = if cache_read > 0 {
+                cache_read
+            } else {
+                models.iter().map(|m| m.cached_input_tokens).sum()
+            };
+            let cached_input_tokens = (cached_sum > 0).then_some(cached_sum);
             out.push(Action::Emit(Event::Usage {
                 input_tokens,
                 output_tokens,
+                cached_input_tokens,
                 cost,
+                models,
             }));
         }
         if msg["is_error"] == Value::Bool(true) && msg["subtype"].as_str() != Some("success") {
@@ -861,32 +899,6 @@ fn is_limit_message(message: &str) -> bool {
         || lower.contains("overloaded")
         || lower.contains("hit your limit")
         || lower.contains("429")
-}
-
-/// Formats a non-negative Unix timestamp in seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
-fn unix_secs_to_iso(secs: i64) -> Option<String> {
-    if secs < 0 {
-        return None;
-    }
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let sec = rem % 60;
-    // Howard Hinnant's civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    Some(format!(
-        "{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"
-    ))
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -1032,7 +1044,9 @@ mod tests {
                 Action::Emit(Event::Usage {
                     input_tokens: 10,
                     output_tokens: 5,
+                    cached_input_tokens: None,
                     cost: Some(0.01),
+                    models: Vec::new(),
                 }),
                 Action::TurnDone,
             ]
@@ -1215,30 +1229,61 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_event_emits_limit_reached_with_iso_reset() {
+    fn rate_limit_event_emits_limits_and_limit_reached() {
         let mut s = Session::new(Options::default());
         s.start();
         s.on_line(
-            r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{}}}"#,
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"}}}}"#,
         );
         s.prompt("hi");
-        // Allowed warnings do not trigger limit_reached.
+        // Allowed warning without utilization emits nothing.
         assert!(
             s.on_line(
                 r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1735689600}}"#
             )
             .is_empty()
         );
-        // Rejected emits LimitReached with ISO reset time.
-        let actions = s.on_line(
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1735689600,"message":"5h usage limit hit"}}"#,
+        // Non-rejected event with utilization emits Limits only (not LimitReached).
+        let warn = s.on_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.26,"resetsAt":1735689600}}"#,
         );
+        assert_eq!(warn.len(), 1);
+        let Action::Emit(Event::Limits(snap)) = &warn[0] else {
+            panic!("expected Limits, got {warn:?}");
+        };
+        assert_eq!(snap.plan.as_deref(), Some("Max"));
+        assert_eq!(snap.account.as_deref(), Some("dev@example.com"));
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].id, "five-hour");
+        assert!((snap.windows[0].used_percent - 26.0).abs() < 0.01);
+
+        // Second window accumulates alongside the first.
+        let second = s.on_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"seven_day_opus","utilization":0.82,"resetsAt":1736035200}}"#,
+        );
+        let Action::Emit(Event::Limits(snap2)) = &second[0] else {
+            panic!("expected Limits, got {second:?}");
+        };
+        assert_eq!(snap2.windows.len(), 2);
+        assert_eq!(snap2.windows[0].id, "five-hour");
+        assert_eq!(snap2.windows[1].id, "weekly-opus");
+        assert_eq!(snap2.windows[1].model.as_deref(), Some("opus"));
+
+        // Rejected emits both updated Limits (100%) and LimitReached with ISO reset time.
+        let actions = s.on_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1735689600,"message":"5h usage limit hit"}}"#,
+        );
+        assert_eq!(actions.len(), 2);
+        let Action::Emit(Event::Limits(snap3)) = &actions[0] else {
+            panic!("expected Limits first, got {actions:?}");
+        };
+        assert_eq!(snap3.windows[0].used_percent, 100.0);
         assert_eq!(
-            actions,
-            [Action::Emit(Event::LimitReached {
+            actions[1],
+            Action::Emit(Event::LimitReached {
                 reset_at: Some("2025-01-01T00:00:00Z".into()),
                 message: "5h usage limit hit".into(),
-            })]
+            })
         );
         // Subsequent error result does not duplicate LimitReached.
         let done = s.on_line(

@@ -43,6 +43,15 @@
     "cost": 0.000023000000000000003,
     "event": "usage",
     "input_tokens": 80,
+    "models": [
+      {
+        "cached_input_tokens": 0,
+        "cost": 0.000023000000000000003,
+        "input_tokens": 80,
+        "model": "claude-haiku-5-5",
+        "output_tokens": 30
+      }
+    ],
     "output_tokens": 30
   },
   "turn_done"

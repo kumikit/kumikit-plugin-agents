@@ -14,6 +14,15 @@
     "cost": 3.7e-6,
     "event": "usage",
     "input_tokens": 12,
+    "models": [
+      {
+        "cached_input_tokens": 0,
+        "cost": 3.7e-6,
+        "input_tokens": 12,
+        "model": "claude-haiku-5-5",
+        "output_tokens": 5
+      }
+    ],
     "output_tokens": 5
   },
   "turn_done"

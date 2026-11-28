@@ -23,9 +23,11 @@ pub struct Provider {
     pub mode: Option<String>,
     /// `acp.auth-method` from the manifest.
     pub auth_method: Option<String>,
+    /// Optional `[runtime] wasm` filename (e.g. a plan-limits reader component).
+    pub wasm: Option<String>,
 }
 
-/// Every provider under `providers/`.
+/// Every declarative ACP provider under `providers/`.
 pub fn providers(root: &Path) -> Result<Vec<Provider>, String> {
     let mut out = Vec::new();
     let dir = root.join("providers");
@@ -40,21 +42,23 @@ pub fn providers(root: &Path) -> Result<Vec<Provider>, String> {
         let text = std::fs::read_to_string(d.join("plugin.toml")).map_err(|e| e.to_string())?;
         let manifest: toml::Value =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", d.display()))?;
-        if manifest.get("runtime").is_some() {
-            continue;
-        }
-        let acp = manifest
+        let Some(acp) = manifest
             .get("contributes")
             .and_then(|c| c.get("providers"))
             .and_then(|p| p.get(0))
-            .and_then(|p| p.get("acp"));
-        let mode = acp
-            .and_then(|a| a.get("mode"))
+            .and_then(|p| p.get("acp"))
+        else {
+            continue;
+        };
+        let mode = acp.get("mode").and_then(|m| m.as_str()).map(str::to_owned);
+        let auth_method = acp
+            .get("auth-method")
             .and_then(|m| m.as_str())
             .map(str::to_owned);
-        let auth_method = acp
-            .and_then(|a| a.get("auth-method"))
-            .and_then(|m| m.as_str())
+        let wasm = manifest
+            .get("runtime")
+            .and_then(|r| r.get("wasm"))
+            .and_then(|w| w.as_str())
             .map(str::to_owned);
         let name = d
             .file_name()
@@ -65,6 +69,7 @@ pub fn providers(root: &Path) -> Result<Vec<Provider>, String> {
             dir: d,
             mode,
             auth_method,
+            wasm,
         });
     }
     Ok(out)

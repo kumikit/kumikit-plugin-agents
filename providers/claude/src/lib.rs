@@ -8,17 +8,19 @@
 
 pub mod config;
 pub mod stream;
+pub mod usage;
 
 use std::cell::RefCell;
 
 use kumikit_provider::{
     Child, Decision, Error, ErrorCode, Event, Model, Plugin, Provider, ProviderRef, SessionConfig,
     SpawnRequest, UserInput, events, models, process, session as provider_session, steering,
-    take_line,
+    take_line, usage as provider_usage,
 };
 
 use crate::config::{Config, McpServerSpec};
 use crate::stream::{Action, Attachment, Options, Session};
+use crate::usage::{CliUsageOutcome, Limits, parse_cli_usage_json, parse_get_usage_response};
 
 fn split_attachments(raw: &str) -> (String, Vec<Attachment>) {
     const MARKER: &str = "[kumikit-attachments:";
@@ -96,17 +98,38 @@ fn wit_event(e: stream::Event) -> Event {
             input_tokens,
             output_tokens,
             cost,
+            ..
         } => Event::Usage(events::Usage {
             input_tokens,
             output_tokens,
             cost,
         }),
-        S::CommandsAvailable { .. } | S::LimitReached { .. } => {
+        S::Limits(_) | S::CommandsAvailable { .. } | S::LimitReached { .. } => {
             Event::Plugin(events::PluginEvent {
                 kind: "claude.session".into(),
                 data: "null".into(),
             })
         }
+    }
+}
+
+fn wit_limits(l: Limits) -> provider_usage::Limits {
+    provider_usage::Limits {
+        plan: l.plan,
+        account: l.account,
+        account_url: l.account_url,
+        windows: l
+            .windows
+            .into_iter()
+            .map(|w| provider_usage::LimitWindow {
+                id: w.id,
+                label: w.label,
+                group: w.group,
+                used_percent: w.used_percent,
+                resets_at: w.resets_at,
+                model: w.model,
+            })
+            .collect(),
     }
 }
 
@@ -199,6 +222,38 @@ impl State {
                 }
                 Action::Emit(stream::Event::LimitReached { reset_at, message }) => {
                     match provider_session::emit_limit(reset_at.as_deref(), &message) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(stream::Event::Limits(limits)) => {
+                    match provider_usage::emit_limits(&wit_limits(limits)) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(stream::Event::Usage { models, .. }) if !models.is_empty() => {
+                    let list: Vec<provider_usage::ModelUsage> = models
+                        .into_iter()
+                        .map(|m| provider_usage::ModelUsage {
+                            model: m.model,
+                            input_tokens: m.input_tokens,
+                            output_tokens: m.output_tokens,
+                            cached_input_tokens: m.cached_input_tokens,
+                            cost: m.cost,
+                        })
+                        .collect();
+                    match provider_usage::emit_turn_usage(&list) {
                         Ok(()) => {}
                         Err(_) if cancelled => {}
                         Err(e) if is_cancelled(&e) => {
@@ -525,7 +580,164 @@ impl Provider for Claude {
     }
 }
 
+const CLI_USAGE_OUTPUT_LIMIT: usize = 256 * 1024;
+
+fn has_non_subscription_override(cfg: &Config) -> bool {
+    let is_override = |k: &str| {
+        k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL")
+            || k.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+            || k.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+    };
+    cfg.env.keys().any(|k| is_override(k)) || cfg.secret_env.keys().any(|k| is_override(k))
+}
+
+fn quiet_probe_env(cfg: &Config) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = cfg
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, v) in [
+        ("TERM", "dumb"),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_ERROR_REPORTING", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ] {
+        if !env.iter().any(|(existing, _)| existing == k) {
+            env.push((k.into(), v.into()));
+        }
+    }
+    env
+}
+
+/// Asks Claude Code for account plan limits via its `get_usage` control request in
+/// `stream-json` mode (no prompt is sent). Returns `None` if the request is unsupported
+/// or returns no windows, so the caller can fall back to `claude -p /usage`.
+fn read_limits_via_control_request(cfg: &Config) -> Option<Limits> {
+    let child = process::spawn(&SpawnRequest {
+        program: cfg.command.clone(),
+        args: cfg.args_for("default", None, None),
+        cwd: None,
+        env: quiet_probe_env(cfg),
+        secret_env: cfg.secret_env.clone().into_iter().collect(),
+    })
+    .ok()?;
+    let mut state = State {
+        session: Session::new(Options::default()),
+        child,
+        buf: Vec::new(),
+    };
+    let start = state.session.start();
+    if !matches!(state.run(start), Ok(Stop::Ready(_))) {
+        state.child.close_stdin();
+        state.child.kill();
+        return None;
+    }
+    let req_id = "req-usage-1";
+    let mut req = serde_json::json!({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "get_usage",
+            "skip_behaviors": true,
+        }
+    })
+    .to_string();
+    req.push('\n');
+    if state.child.write_stdin(req.as_bytes()).is_err() {
+        state.child.close_stdin();
+        state.child.kill();
+        return None;
+    }
+    let account = state.session.account_info().cloned();
+    let mut found = None;
+    for _ in 0..64 {
+        let Ok(Input::Line(line)) = state.read_next() else {
+            break;
+        };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if msg["type"].as_str() == Some("control_response")
+            && msg["response"]["request_id"].as_str() == Some(req_id)
+        {
+            if msg["response"]["subtype"].as_str() == Some("success") {
+                found = parse_get_usage_response(&msg["response"]["response"], account.as_ref());
+            }
+            break;
+        }
+    }
+    state.child.close_stdin();
+    state.child.kill();
+    found
+}
+
+/// Fallback when `get_usage` is unavailable: runs `claude -p /usage --output-format json`
+/// with all tools disabled and `--max-turns 1` (no model call).
+fn read_limits_via_cli_fallback(cfg: &Config) -> Result<Option<Limits>, Error> {
+    let mut args = cfg.args.clone();
+    args.extend([
+        "-p".to_owned(),
+        "/usage".to_owned(),
+        "--output-format".to_owned(),
+        "json".to_owned(),
+        "--safe-mode".to_owned(),
+        "--no-session-persistence".to_owned(),
+        "--tools".to_owned(),
+        String::new(),
+        "--max-turns".to_owned(),
+        "1".to_owned(),
+    ]);
+    let child = process::spawn(&SpawnRequest {
+        program: cfg.command.clone(),
+        args,
+        cwd: None,
+        env: quiet_probe_env(cfg),
+        secret_env: cfg.secret_env.clone().into_iter().collect(),
+    })?;
+    child.close_stdin();
+    let mut stdout = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = child.read_stdout(64 * 1024)? {
+        if stdout.len().saturating_add(chunk.len()) > CLI_USAGE_OUTPUT_LIMIT {
+            truncated = true;
+            break;
+        }
+        stdout.extend_from_slice(&chunk);
+    }
+    if truncated {
+        child.kill();
+        return Err(err(
+            ErrorCode::Limit,
+            "Claude Code /usage output exceeded size limit",
+        ));
+    }
+    let _ = child.wait();
+    match parse_cli_usage_json(&stdout) {
+        CliUsageOutcome::Found(limits) => Ok(Some(limits)),
+        CliUsageOutcome::NoSubscription => Ok(None),
+        CliUsageOutcome::Unavailable => {
+            Err(err(ErrorCode::Io, "Claude Code did not return plan limits"))
+        }
+    }
+}
+
+impl provider_usage::LimitsReader for Claude {
+    fn read_limits(provider: ProviderRef) -> Result<Option<provider_usage::Limits>, Error> {
+        let cfg = config(&provider)?;
+        if has_non_subscription_override(&cfg) {
+            return Ok(None);
+        }
+        if let Some(limits) = read_limits_via_control_request(&cfg) {
+            return Ok(Some(wit_limits(limits)));
+        }
+        read_limits_via_cli_fallback(&cfg).map(|opt| opt.map(wit_limits))
+    }
+}
+
 kumikit_provider::export_provider!(Claude);
+kumikit_provider::export_limits_reader!(Claude);
 
 #[cfg(test)]
 mod tests {

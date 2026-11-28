@@ -15,19 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - uses: kumikit/kumikit/.github/actions/setup-kumikit@v0.1.0-m8.3
+      - uses: kumikit/kumikit/.github/actions/setup-kumikit@v0.1.0-m9.1
         with:
           tools: kumikit,test-kit
       - name: Format and clippy (native and wasm32-wasip2)
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --target wasm32-wasip2 -p kumikit-provider-claude -- -D warnings
+          cargo clippy --target wasm32-wasip2 -p kumikit-provider-claude -p kumikit-provider-antigravity -- -D warnings
       - name: Unit and replay tests
         run: |
           cargo test -p kumikit-agents-harness
           cargo test -p kumikit-provider-claude
+          cargo test -p kumikit-provider-antigravity
       - name: Build WASM provider plugins
-        run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-claude
+        run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-claude -p kumikit-provider-antigravity
       - name: End-to-end tests
         run: cargo test -p kumikit-agents-e2e

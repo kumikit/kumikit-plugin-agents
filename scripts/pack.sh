@@ -38,7 +38,7 @@ want_id() {
   esac
 }
 
-for name in antigravity copilot cursor opencode; do
+for name in copilot cursor opencode; do
   id=$(read_field "providers/$name/plugin.toml" id)
   ver=$(read_field "providers/$name/plugin.toml" version)
   want_id "$id" || continue
@@ -47,6 +47,21 @@ for name in antigravity copilot cursor opencode; do
   cp "providers/$name/plugin.toml" "providers/$name/README.md" "providers/$name/icon.svg" "$d/"
   "$KUMIKIT_BIN" plugin pack "$d" -o "$OUT/$id-$ver.kkp"
 done
+
+id=$(read_field "providers/antigravity/plugin.toml" id)
+ver=$(read_field "providers/antigravity/plugin.toml" version)
+if want_id "$id"; then
+  wasm="target/wasm32-wasip2/release/kumikit_provider_antigravity.wasm"
+  if [ ! -f "$wasm" ]; then
+    echo "missing $wasm — run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-antigravity" >&2
+    exit 1
+  fi
+  d="$STAGE/antigravity"
+  mkdir -p "$d"
+  cp providers/antigravity/plugin.toml providers/antigravity/README.md providers/antigravity/icon.svg "$d/"
+  cp "$wasm" "$d/reader.wasm"
+  "$KUMIKIT_BIN" plugin pack "$d" -o "$OUT/$id-$ver.kkp"
+fi
 
 id=$(read_field "providers/claude/plugin.toml" id)
 ver=$(read_field "providers/claude/plugin.toml" version)
