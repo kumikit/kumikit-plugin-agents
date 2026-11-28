@@ -1,12 +1,16 @@
-# A declarative ACP provider: Antigravity CLI through kumikit.provider-acp, with no code.
+# Antigravity CLI over kumikit.provider-acp, with a small plan-limits reader component.
 id = "kumikit.provider-antigravity"
 name = "Antigravity"
-version = "0.1.2"
+version = "0.2.0"
 description = "Google Antigravity CLI as a Kumikit provider, over its Agent Client Protocol mode."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
 kind = ["provider"]
 api = "^0.2"
+
+[runtime]
+wasm = "reader.wasm"
+worlds = ["kumikit:plugin/plugin@0.2.0", "kumikit:usage/reader@0.1.0"]
 
 [permissions]
 spawn = ["agy"]

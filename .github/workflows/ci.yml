@@ -22,12 +22,13 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --target wasm32-wasip2 -p kumikit-provider-claude -- -D warnings
+          cargo clippy --target wasm32-wasip2 -p kumikit-provider-claude -p kumikit-provider-antigravity -- -D warnings
       - name: Unit and replay tests
         run: |
           cargo test -p kumikit-agents-harness
           cargo test -p kumikit-provider-claude
+          cargo test -p kumikit-provider-antigravity
       - name: Build WASM provider plugins
-        run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-claude
+        run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-claude -p kumikit-provider-antigravity
       - name: End-to-end tests
         run: cargo test -p kumikit-agents-e2e

@@ -1,0 +1,20 @@
+[package]
+name = "kumikit-provider-antigravity"
+description = "Plan-limits reader component for the Antigravity declarative ACP provider plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+kumikit-plugin.workspace = true
+kumikit-provider.workspace = true
+serde_json.workspace = true

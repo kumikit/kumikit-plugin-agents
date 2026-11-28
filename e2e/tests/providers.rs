@@ -180,7 +180,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.11", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
+            json!({ "protocol": "0.12", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
         );
         c
     }
@@ -264,22 +264,33 @@ impl Core {
         );
     }
 
-    /// A provider as published: its manifest, README and icon.
+    /// A provider as published: its manifest, README, icon and optional reader WASM.
     fn install_provider(&mut self, bins: &Bins, p: &Provider) -> Value {
         let (manifest, readme, icon) = (
             p.dir.join("plugin.toml"),
             p.dir.join("README.md"),
             p.dir.join("icon.svg"),
         );
-        self.install_files(
-            bins,
-            &p.name,
-            &[
-                ("plugin.toml", &manifest),
-                ("README.md", &readme),
-                ("icon.svg", &icon),
-            ],
-        )
+        let mut files: Vec<(&str, PathBuf)> = vec![
+            ("plugin.toml", manifest),
+            ("README.md", readme),
+            ("icon.svg", icon),
+        ];
+        if let Some(wasm_name) = &p.wasm {
+            let built = repo_root().join(format!(
+                "target/wasm32-wasip2/release/kumikit_provider_{}.wasm",
+                p.name.replace('-', "_")
+            ));
+            assert!(
+                built.is_file(),
+                "{} is missing: run `cargo build --target wasm32-wasip2 --release -p kumikit-provider-{}`",
+                built.display(),
+                p.name
+            );
+            files.push((wasm_name.as_str(), built));
+        }
+        let refs: Vec<(&str, &Path)> = files.iter().map(|(n, p)| (*n, p.as_path())).collect();
+        self.install_files(bins, &p.name, &refs)
     }
 
     fn open_workspace(&mut self) -> String {
@@ -358,6 +369,10 @@ fn expected_kinds(path: &Path) -> Vec<String> {
                 "approval.resolved".to_owned(),
             ]);
         } else if let Some(kind) = e["event"].as_str() {
+            if kind == "limits" {
+                // `emit-limits` publishes on the `usage` topic, not the thread log.
+                continue;
+            }
             out.push(if kind == "plugin" {
                 "plugin.event".to_owned()
             } else {
@@ -879,4 +894,237 @@ fn live_claude() {
         text.to_lowercase().contains("hello from kumikit"),
         "claude said {text:?}"
     );
+}
+
+#[cfg(unix)]
+fn write_fake_bin(dir: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_limits_reader_parses_report_and_gates_old_cli() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let p = providers(&root)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "antigravity")
+        .unwrap();
+
+    // 1. Supported version (1.5.19) returns grouped plan limit windows on refresh.
+    let bin_dir = TempDir::new().unwrap();
+    write_fake_bin(
+        bin_dir.path(),
+        "agy",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.5.19"
+  exit 0
+fi
+cat <<'EOF'
+{"status":"SUCCESS","num_turns":0,"usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.74,"reset_time":"2026-11-28T18:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.15,"reset_time":"2026-12-05T00:00:00Z"}]}]}}}
+EOF
+"#,
+    );
+    let mut core = Core::start(&bins, Some(bin_dir.path()));
+    core.install_provider_acp(&bins);
+    core.install_provider(&bins, &p);
+
+    let plist = core.call("provider.list", json!({}));
+    let entry = plist["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "kumikit.provider-antigravity/antigravity")
+        .unwrap();
+    assert_eq!(entry["readsLimits"], true, "expected readsLimits: {entry}");
+
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-antigravity/antigravity" }),
+    );
+    let windows = refreshed["limits"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2, "{refreshed}");
+    assert_eq!(windows[0]["group"], "Gemini Models");
+    assert_eq!(windows[0]["label"], "5 hours");
+    assert!((windows[0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
+    assert_eq!(windows[1]["group"], "Claude and GPT models");
+    assert_eq!(windows[1]["label"], "Weekly");
+    assert!((windows[1]["usedPercent"].as_f64().unwrap() - 85.0).abs() < 0.1);
+
+    // 2. Old CLI (1.1.10) stops at the version gate and never runs /usage.
+    let old_dir = TempDir::new().unwrap();
+    let marker = old_dir.path().join("ran-usage");
+    write_fake_bin(
+        old_dir.path(),
+        "agy",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"1.1.10\"\n  exit 0\nfi\ntouch \"{}\"\nexit 1\n",
+            marker.display()
+        ),
+    );
+    let mut old_core = Core::start(&bins, Some(old_dir.path()));
+    old_core.install_provider_acp(&bins);
+    old_core.install_provider(&bins, &p);
+    let old_refreshed = old_core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-antigravity/antigravity" }),
+    );
+    assert!(old_refreshed["limits"].is_null(), "{old_refreshed}");
+    assert!(!marker.exists(), "version gate must not invoke /usage");
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_usage_limits_pushed_during_turn_and_read_on_refresh() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let claude_dir = root.join("providers/claude");
+    let claude_wasm = root.join("target/wasm32-wasip2/release/kumikit_provider_claude.wasm");
+
+    let bin_dir = TempDir::new().unwrap();
+    // Copy fake-acp-agent directory onto PATH by delegating via fake `claude` script.
+    write_fake_bin(
+        bin_dir.path(),
+        "claude",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"}}}}'
+      ;;
+    *'"subtype":"get_usage"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-usage-1","response":{"subscription_type":"max","rate_limits":{"five_hour":{"utilization":42.0,"resets_at":"2026-11-28T18:00:00Z"},"seven_day":{"utilization":65.0,"resets_at":"2026-12-04T00:00:00Z"}}}}}'
+      exit 0
+      ;;
+    *'"type":"user"'*)
+      echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.26,"resetsAt":1795888800}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}'
+      echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.051,"usage":{"input_tokens":100,"cache_read_input_tokens":200,"output_tokens":80},"model_usage_since_last_result":{"claude-opus-4-6":{"inputTokens":100,"cacheCreationInputTokens":0,"cacheReadInputTokens":200,"outputTokens":80,"costUSD":0.05},"claude-haiku-4-5":{"inputTokens":40,"cacheCreationInputTokens":0,"cacheReadInputTokens":10,"outputTokens":20,"costUSD":0.001}}}'
+      ;;
+  esac
+done
+"#,
+    );
+
+    let mut core = Core::start(&bins, Some(bin_dir.path()));
+    let ws = core.open_workspace();
+    let claude_manifest = claude_dir.join("plugin.toml");
+    let claude_schema = claude_dir.join("claude.schema.json");
+    let claude_readme = claude_dir.join("README.md");
+    let claude_icon = claude_dir.join("icon.svg");
+    core.install_files(
+        &bins,
+        "provider-claude",
+        &[
+            ("plugin.toml", &claude_manifest),
+            ("claude.schema.json", &claude_schema),
+            ("README.md", &claude_readme),
+            ("icon.svg", &claude_icon),
+            ("plugin.wasm", &claude_wasm),
+        ],
+    );
+
+    let plist = core.call("provider.list", json!({}));
+    let entry = plist["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "kumikit.provider-claude/claude")
+        .unwrap();
+    assert_eq!(entry["readsLimits"], true, "{entry}");
+
+    core.call("events.subscribe", json!({ "topic": "usage", "after": 0 }));
+    let topic = core.send(&ws, "kumikit.provider-claude/claude", "hi");
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let e = core.event(&topic, deadline);
+        if e["kind"] == "turn.ended" {
+            assert_eq!(e["data"]["outcome"], "done", "{e}");
+            break;
+        }
+    }
+
+    // Pushed rate_limit_event stored a 26% 5h snapshot.
+    let limits = core.call(
+        "usage.limits",
+        json!({ "provider": "kumikit.provider-claude/claude" }),
+    );
+    let snap = &limits["providers"][0]["limits"];
+    assert_eq!(snap["plan"], "Max");
+    assert_eq!(snap["account"], "dev@example.com");
+    assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
+
+    // Multi-model breakdown recorded in usage.summary.
+    let summary = core.call(
+        "usage.summary",
+        json!({ "provider": "kumikit.provider-claude/claude", "days": 30, "tzOffsetMinutes": 0 }),
+    );
+    let models = summary["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "{summary}");
+    assert_eq!(summary["totals"]["cachedInputTokens"], 210);
+
+    // On-demand refresh runs get_usage and replaces snapshot with 42% / 65%.
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-claude/claude" }),
+    );
+    let rwin = refreshed["limits"]["windows"].as_array().unwrap();
+    assert_eq!(rwin.len(), 2, "{refreshed}");
+    assert!((rwin[0]["usedPercent"].as_f64().unwrap() - 42.0).abs() < 0.1);
+    assert!((rwin[1]["usedPercent"].as_f64().unwrap() - 65.0).abs() < 0.1);
+}
+
+#[test]
+#[ignore = "live: reads Claude Code plan limits with your sign-in"]
+fn live_claude_limits() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let claude_dir = root.join("providers/claude");
+    let claude_wasm = root.join("target/wasm32-wasip2/release/kumikit_provider_claude.wasm");
+    let mut core = Core::start(&bins, None);
+    let claude_manifest = claude_dir.join("plugin.toml");
+    let claude_schema = claude_dir.join("claude.schema.json");
+    let claude_readme = claude_dir.join("README.md");
+    let claude_icon = claude_dir.join("icon.svg");
+    core.install_files(
+        &bins,
+        "provider-claude",
+        &[
+            ("plugin.toml", &claude_manifest),
+            ("claude.schema.json", &claude_schema),
+            ("README.md", &claude_readme),
+            ("icon.svg", &claude_icon),
+            ("plugin.wasm", &claude_wasm),
+        ],
+    );
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-claude/claude" }),
+    );
+    assert!(refreshed["observedAt"].is_string(), "{refreshed}");
+}
+
+#[test]
+#[ignore = "live: reads Antigravity plan limits via agy -p /usage with your sign-in"]
+fn live_antigravity_limits() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let p = providers(&root)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "antigravity")
+        .unwrap();
+    let mut core = Core::start(&bins, None);
+    core.install_provider_acp(&bins);
+    core.install_provider(&bins, &p);
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-antigravity/antigravity" }),
+    );
+    assert!(refreshed["observedAt"].is_string(), "{refreshed}");
 }
