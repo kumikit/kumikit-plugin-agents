@@ -57,10 +57,10 @@ jobs:
         with:
           fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
-      - uses: kumikit/kumikit/.github/actions/setup-kumikit@v0.1.0-m8.3
+      - uses: kumikit/kumikit/.github/actions/setup-kumikit@v0.1.0-m9.1
         with:
           tools: kumikit
-      - name: Build release WASM (if releasing kumikit.provider-claude)
+      - name: Build release WASM (if releasing providers with WASM components)
         env:
           PLUGINS: ${{ needs.detect.outputs.plugins }}
         run: |
@@ -68,6 +68,12 @@ jobs:
             *" kumikit.provider-claude "*)
               cargo test -p kumikit-provider-claude
               cargo build --target wasm32-wasip2 --release -p kumikit-provider-claude
+              ;;
+          esac
+          case " $PLUGINS " in
+            *" kumikit.provider-antigravity "*)
+              cargo test -p kumikit-provider-antigravity
+              cargo build --target wasm32-wasip2 --release -p kumikit-provider-antigravity
               ;;
           esac
       - name: Pack, sign and verify packages
