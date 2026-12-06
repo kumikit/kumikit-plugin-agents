@@ -1,0 +1,126 @@
+[
+  {
+    "ready": "claude-session"
+  },
+  {
+    "call": "toolu_edit_2",
+    "event": "tool_started",
+    "input": {
+      "file_path": "/workspace/notes.txt"
+    },
+    "name": "Read"
+  },
+  {
+    "call": "toolu_edit_2",
+    "chunk": "1\talpha\n2\tbeta\n3\tgamma\n4\t",
+    "event": "tool_output"
+  },
+  {
+    "call": "toolu_edit_2",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "1\talpha\n2\tbeta\n3\tgamma\n4\t"
+  },
+  {
+    "call": "toolu_edit_4",
+    "event": "tool_started",
+    "input": {
+      "file_path": "/workspace/notes.txt",
+      "new_string": "BETA",
+      "old_string": "beta",
+      "replace_all": false
+    },
+    "name": "Edit"
+  },
+  {
+    "call": "toolu_edit_4",
+    "chunk": "The file /workspace/notes.txt has been updated successfully. (file state is current in your context — no need to Read it back)",
+    "event": "tool_output"
+  },
+  {
+    "diff": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n",
+    "event": "file_changed",
+    "path": "notes.txt"
+  },
+  {
+    "call": "toolu_edit_4",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "The file /workspace/notes.txt has been updated successfully. (file state is current in your context — no need to Read it back)"
+  },
+  {
+    "call": "toolu_edit_5",
+    "event": "tool_started",
+    "input": {
+      "content": "hi\n",
+      "file_path": "/workspace/hello.txt"
+    },
+    "name": "Write"
+  },
+  {
+    "call": "toolu_edit_5",
+    "chunk": "File created successfully at: /workspace/hello.txt (file state is current in your context — no need to Read it back)",
+    "event": "tool_output"
+  },
+  {
+    "diff": "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1,1 @@\n+hi\n",
+    "event": "file_changed",
+    "path": "hello.txt"
+  },
+  {
+    "call": "toolu_edit_5",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "File created successfully at: /workspace/hello.txt (file state is current in your context — no need to Read it back)"
+  },
+  {
+    "call": "toolu_edit_7",
+    "event": "tool_started",
+    "input": {
+      "content": "one\ntwo\nthree\n",
+      "file_path": "/workspace/notes.txt"
+    },
+    "name": "Write"
+  },
+  {
+    "call": "toolu_edit_7",
+    "chunk": "The file /workspace/notes.txt has been updated successfully. (file state is current in your context — no need to Read it back)",
+    "event": "tool_output"
+  },
+  {
+    "diff": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,3 +1,3 @@\n-alpha\n-BETA\n-gamma\n+one\n+two\n+three\n",
+    "event": "file_changed",
+    "path": "notes.txt"
+  },
+  {
+    "call": "toolu_edit_7",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "The file /workspace/notes.txt has been updated successfully. (file state is current in your context — no need to Read it back)"
+  },
+  {
+    "event": "text_delta",
+    "text": "Done."
+  },
+  {
+    "event": "text_done",
+    "text": "Done."
+  },
+  {
+    "cached_input_tokens": 80472,
+    "cost": 0.00413262,
+    "event": "usage",
+    "input_tokens": 95863,
+    "models": [
+      {
+        "cached_input_tokens": 80472,
+        "cost": 0.00413262,
+        "input_tokens": 95863,
+        "model": "claude-haiku-5-5",
+        "output_tokens": 501
+      }
+    ],
+    "output_tokens": 501
+  },
+  "turn_done"
+]

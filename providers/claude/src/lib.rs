@@ -14,8 +14,8 @@ use std::cell::RefCell;
 
 use kumikit_provider::{
     Child, Decision, Error, ErrorCode, Event, Model, Plugin, Provider, ProviderRef, SessionConfig,
-    SpawnRequest, UserInput, events, models, process, session as provider_session, steering,
-    take_line, usage as provider_usage,
+    SpawnRequest, UserInput, events, models, process, questions as provider_questions,
+    session as provider_session, steering, take_line, usage as provider_usage,
 };
 
 use crate::config::{Config, McpServerSpec};
@@ -94,6 +94,7 @@ fn wit_event(e: stream::Event) -> Event {
             ok,
             result: result.as_ref().map(json),
         }),
+        S::FileChanged { path, diff } => Event::FileChanged(events::FileChanged { path, diff }),
         S::Usage {
             input_tokens,
             output_tokens,
@@ -296,6 +297,69 @@ impl State {
                     queue.extend(
                         self.session
                             .decide(&request_id, &detail, decision)
+                            .into_iter()
+                            .rev(),
+                    );
+                }
+                Action::Ask {
+                    request_id,
+                    kind,
+                    summary,
+                    detail,
+                    questions,
+                } => {
+                    let response = if cancelled {
+                        stream::QuestionResponse::Cancelled
+                    } else {
+                        let wit_qs: Vec<provider_questions::Question> = questions
+                            .into_iter()
+                            .map(|q| provider_questions::Question {
+                                id: q.id,
+                                header: q.header,
+                                question: q.question,
+                                options: q
+                                    .options
+                                    .into_iter()
+                                    .map(|o| provider_questions::QuestionOption {
+                                        label: o.label,
+                                        description: o.description,
+                                    })
+                                    .collect(),
+                                multi_select: q.multi_select,
+                                allow_other: q.allow_other,
+                            })
+                            .collect();
+                        match provider_questions::ask(
+                            &kind,
+                            &summary,
+                            Some(&detail.to_string()),
+                            &wit_qs,
+                        ) {
+                            Ok(provider_questions::Response::Answered(answers)) => {
+                                stream::QuestionResponse::Answered(
+                                    answers
+                                        .into_iter()
+                                        .map(|a| stream::QuestionAnswer {
+                                            question: a.question,
+                                            values: a.values,
+                                        })
+                                        .collect(),
+                                )
+                            }
+                            Ok(provider_questions::Response::Declined) => {
+                                stream::QuestionResponse::Declined
+                            }
+                            Err(e) if is_cancelled(&e) => {
+                                cancelled = true;
+                                queue.extend(self.session.cancel().into_iter().rev());
+                                stream::QuestionResponse::Cancelled
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    queue.extend(
+                        self.session
+                            .answer_questions(&request_id, &detail, response)
                             .into_iter()
                             .rev(),
                     );
@@ -545,7 +609,10 @@ impl Provider for Claude {
             secret_env: config.secret_env.clone().into_iter().collect(),
         })?;
         let mut state = State {
-            session: Session::new(Options { resume: cfg.resume }),
+            session: Session::new(Options {
+                resume: cfg.resume,
+                root: Some(cfg.workspace_root),
+            }),
             child,
             buf: Vec::new(),
         };

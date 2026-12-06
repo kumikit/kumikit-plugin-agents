@@ -6,13 +6,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use kumikit_provider_claude::stream::{Action, Decision, Options, Session};
+use kumikit_provider_claude::stream::{
+    Action, Decision, Options, Question, QuestionAnswer, QuestionResponse, Session,
+};
 use serde_json::{Value, json};
 
 struct Replay {
     session: Session,
     writes: VecDeque<String>,
     approvals: HashMap<String, Value>,
+    asks: HashMap<String, (Value, Vec<Question>)>,
     log: Vec<Value>,
 }
 
@@ -32,6 +35,22 @@ impl Replay {
                         .push(json!({"approve": {"kind": kind, "summary": summary}}));
                     self.approvals.insert(request_id, detail);
                 }
+                Action::Ask {
+                    request_id,
+                    kind,
+                    summary,
+                    detail,
+                    questions,
+                } => {
+                    self.log.push(json!({
+                        "ask": {
+                            "kind": kind,
+                            "summary": summary,
+                            "questions": questions,
+                        }
+                    }));
+                    self.asks.insert(request_id, (detail, questions));
+                }
                 Action::Ready { session } => self.log.push(json!({"ready": session})),
                 Action::TurnDone => self.log.push(json!("turn_done")),
                 Action::Failed(m) => self.log.push(json!({"failed": m})),
@@ -50,9 +69,13 @@ fn replay(path: &Path) -> Result<Vec<Value>, String> {
         .collect::<Result<_, _>>()
         .map_err(|e| format!("{name}: {e}"))?;
     let mut r = Replay {
-        session: Session::new(Options::default()),
+        session: Session::new(Options {
+            root: Some("/workspace".into()),
+            ..Options::default()
+        }),
         writes: VecDeque::new(),
         approvals: HashMap::new(),
+        asks: HashMap::new(),
         log: Vec::new(),
     };
     let start = r.session.start();
@@ -85,20 +108,51 @@ fn replay(path: &Path) -> Result<Vec<Value>, String> {
                 let req_id = msg["response"]["request_id"]
                     .as_str()
                     .ok_or_else(|| format!("{name}[{i}]: missing request_id"))?;
-                let detail =
-                    r.approvals.get(req_id).cloned().ok_or_else(|| {
+                let resp = &msg["response"]["response"];
+                if let Some((detail, questions)) = r.asks.get(req_id).cloned() {
+                    let response = if resp["behavior"].as_str() == Some("allow") {
+                        let answers_obj =
+                            resp["updatedInput"]["answers"].as_object().ok_or_else(|| {
+                                format!("{name}[{i}]: missing updatedInput.answers for {req_id}")
+                            })?;
+                        let answers = questions
+                            .iter()
+                            .map(|q| {
+                                let raw = answers_obj
+                                    .get(&q.question)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let values = if q.multi_select {
+                                    raw.split(", ").map(str::to_owned).collect()
+                                } else {
+                                    vec![raw.to_owned()]
+                                };
+                                QuestionAnswer {
+                                    question: q.id.clone(),
+                                    values,
+                                }
+                            })
+                            .collect();
+                        QuestionResponse::Answered(answers)
+                    } else {
+                        QuestionResponse::Declined
+                    };
+                    let actions = r.session.answer_questions(req_id, &detail, response);
+                    r.take(actions);
+                } else {
+                    let detail = r.approvals.get(req_id).cloned().ok_or_else(|| {
                         format!("{name}[{i}]: answer to unknown request {req_id}")
                     })?;
-                let resp = &msg["response"]["response"];
-                let decision = match resp["behavior"].as_str() {
-                    Some("allow") if resp.get("updatedPermissions").is_some() => {
-                        Decision::AllowAlways
-                    }
-                    Some("allow") => Decision::Allow,
-                    _ => Decision::Deny,
-                };
-                let actions = r.session.decide(req_id, &detail, decision);
-                r.take(actions);
+                    let decision = match resp["behavior"].as_str() {
+                        Some("allow") if resp.get("updatedPermissions").is_some() => {
+                            Decision::AllowAlways
+                        }
+                        Some("allow") => Decision::Allow,
+                        _ => Decision::Deny,
+                    };
+                    let actions = r.session.decide(req_id, &detail, decision);
+                    r.take(actions);
+                }
             }
             _ => {}
         }

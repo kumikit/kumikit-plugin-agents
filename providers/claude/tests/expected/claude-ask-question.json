@@ -1,0 +1,80 @@
+[
+  {
+    "ready": "claude-session"
+  },
+  {
+    "call": "toolu_ask_1",
+    "event": "tool_started",
+    "input": {
+      "questions": [
+        {
+          "header": "Downgrade",
+          "multiSelect": false,
+          "options": [
+            {
+              "description": "Refuse when the data is newer than the stable release",
+              "label": "Check before install (Recommended)"
+            },
+            {
+              "description": "Show a warning and continue",
+              "label": "Warn only"
+            }
+          ],
+          "question": "How should Install stable now handle newer data?"
+        }
+      ]
+    },
+    "name": "AskUserQuestion"
+  },
+  {
+    "ask": {
+      "kind": "question",
+      "questions": [
+        {
+          "allow_other": true,
+          "header": "Downgrade",
+          "id": "q0",
+          "multi_select": false,
+          "options": [
+            {
+              "description": "Refuse when the data is newer than the stable release",
+              "label": "Check before install (Recommended)"
+            },
+            {
+              "description": "Show a warning and continue",
+              "label": "Warn only"
+            }
+          ],
+          "question": "How should Install stable now handle newer data?"
+        }
+      ],
+      "summary": "How should Install stable now handle newer data?"
+    }
+  },
+  {
+    "call": "toolu_ask_1",
+    "chunk": "User answered: Check before install (Recommended)",
+    "event": "tool_output"
+  },
+  {
+    "call": "toolu_ask_1",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "User answered: Check before install (Recommended)"
+  },
+  {
+    "event": "text_delta",
+    "text": "I will check the schema before installing."
+  },
+  {
+    "event": "text_done",
+    "text": "I will check the schema before installing."
+  },
+  {
+    "cost": null,
+    "event": "usage",
+    "input_tokens": 50,
+    "output_tokens": 12
+  },
+  "turn_done"
+]
