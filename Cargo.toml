@@ -14,9 +14,9 @@ publish = false
 [workspace.dependencies]
 # The SDKs and provider-acp's ACP translation, pinned to a commit of kumikit/kumikit.
 # Move every pin together (scripts/pin.sh).
-kumikit-plugin = { git = "https://github.com/kumikit/kumikit", rev = "e2249bbc8373b378c5aace3998c1ec1613cb2edd" }
-kumikit-provider = { git = "https://github.com/kumikit/kumikit", rev = "e2249bbc8373b378c5aace3998c1ec1613cb2edd" }
-kumikit-provider-acp = { git = "https://github.com/kumikit/kumikit", rev = "e2249bbc8373b378c5aace3998c1ec1613cb2edd" }
+kumikit-plugin = { git = "https://github.com/kumikit/kumikit", rev = "46ed418de28d4478445b593390803686d4d4f0e3" }
+kumikit-provider = { git = "https://github.com/kumikit/kumikit", rev = "46ed418de28d4478445b593390803686d4d4f0e3" }
+kumikit-provider-acp = { git = "https://github.com/kumikit/kumikit", rev = "46ed418de28d4478445b593390803686d4d4f0e3" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"

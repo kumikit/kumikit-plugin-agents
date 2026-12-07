@@ -54,6 +54,13 @@ pub enum Event {
         /// Structured or string result, if any.
         result: Option<Value>,
     },
+    /// `file.changed`
+    FileChanged {
+        /// Path relative to the workspace root (absolute when outside it).
+        path: String,
+        /// Unified diff of the change.
+        diff: Option<String>,
+    },
     /// `usage`
     Usage {
         /// Input tokens (including cached).
@@ -112,6 +119,54 @@ pub enum Decision {
     Cancelled,
 }
 
+/// One choice of a [`Question`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QuestionOption {
+    /// Display text and value sent back when chosen.
+    pub label: String,
+    /// Optional explanation of the choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One question in an [`Action::Ask`] request (ADR 0047).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Question {
+    /// Id unique within the request (`"q0"`, `"q1"`, …).
+    pub id: String,
+    /// Optional short tag (`header`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The question text.
+    pub question: String,
+    /// Choices offered.
+    pub options: Vec<QuestionOption>,
+    /// Whether several options may be chosen.
+    pub multi_select: bool,
+    /// Whether the person may write their own answer.
+    pub allow_other: bool,
+}
+
+/// The person's answer to one [`Question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionAnswer {
+    /// The question's id.
+    pub question: String,
+    /// Chosen option labels and any written answer, in order.
+    pub values: Vec<String>,
+}
+
+/// Response to [`Action::Ask`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionResponse {
+    /// The person answered every question.
+    Answered(Vec<QuestionAnswer>),
+    /// The person declined to answer.
+    Declined,
+    /// Turn was cancelled before an answer arrived.
+    Cancelled,
+}
+
 /// Something the host glue must perform.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -130,6 +185,19 @@ pub enum Action {
         /// Raw `control_request.request` payload (includes `input` and
         /// `permission_suggestions`).
         detail: Value,
+    },
+    /// Ask the user structured questions, then call [`Session::answer_questions`].
+    Ask {
+        /// Claude Code's `control_request.request_id`.
+        request_id: String,
+        /// Approval kind (`"question"`).
+        kind: String,
+        /// One-line summary.
+        summary: String,
+        /// Raw `control_request.request` payload.
+        detail: Value,
+        /// Questions to render as a form.
+        questions: Vec<Question>,
     },
     /// `start` succeeded; session is ready for prompts.
     Ready {
@@ -183,6 +251,9 @@ enum Phase {
 pub struct Options {
     /// Resumed session id, if any.
     pub resume: Option<String>,
+    /// Absolute path Claude Code runs in (the thread's workspace or worktree); changed files
+    /// are reported relative to it.
+    pub root: Option<String>,
 }
 
 /// One Claude Code `stream-json` session.
@@ -213,6 +284,8 @@ pub struct Session {
     limit_emitted: bool,
     /// Account metadata discovered during `initialize`, if any.
     account: Option<crate::usage::AccountInfo>,
+    /// See [`Options::root`].
+    root: Option<String>,
     /// Latest plan limit windows seen during the session, keyed by window id.
     limits_windows: HashMap<String, crate::usage::LimitWindow>,
 }
@@ -320,6 +393,7 @@ impl Session {
             limit_emitted: false,
             account: None,
             limits_windows: HashMap::new(),
+            root: options.root,
         }
     }
 
@@ -521,6 +595,68 @@ impl Session {
         )]
     }
 
+    /// Sends the `control_response` for an `AskUserQuestion` request (ADR 0047).
+    pub fn answer_questions(
+        &mut self,
+        request_id: &str,
+        detail: &Value,
+        response: QuestionResponse,
+    ) -> Vec<Action> {
+        self.pending_requests.remove(request_id);
+        let body = match response {
+            QuestionResponse::Answered(answers) => {
+                let mut input = detail.get("input").cloned().unwrap_or_else(|| json!({}));
+                if !input.is_object() {
+                    input = json!({});
+                }
+                let raw_questions = input
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut answers_map = serde_json::Map::new();
+                for a in answers {
+                    let key = a
+                        .question
+                        .strip_prefix('q')
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|idx| raw_questions.get(idx))
+                        .and_then(|q| q["question"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or(a.question);
+                    answers_map.insert(key, Value::String(a.values.join(", ")));
+                }
+                if let Some(obj) = input.as_object_mut() {
+                    obj.insert("answers".into(), Value::Object(answers_map));
+                }
+                json!({
+                    "behavior": "allow",
+                    "updatedInput": input,
+                })
+            }
+            QuestionResponse::Declined => json!({
+                "behavior": "deny",
+                "message": "User declined to answer",
+            }),
+            QuestionResponse::Cancelled => json!({
+                "behavior": "deny",
+                "message": "Cancelled",
+                "interrupt": true,
+            }),
+        };
+        vec![Action::Write(
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": body,
+                }
+            })
+            .to_string(),
+        )]
+    }
+
     /// Processes one stdout line from Claude Code.
     pub fn on_line(&mut self, line: &str) -> Vec<Action> {
         let Ok(msg) = serde_json::from_str::<Value>(line) else {
@@ -622,6 +758,30 @@ impl Session {
         };
         let req = &msg["request"];
         if req["subtype"].as_str() == Some("can_use_tool") && self.phase == Phase::Prompting {
+            if req["tool_name"].as_str() == Some("AskUserQuestion")
+                && let Some(questions) = extract_questions(&req["input"])
+            {
+                let summary = if questions.len() == 1 {
+                    questions[0].question.clone()
+                } else if questions.iter().all(|q| q.header.is_some()) {
+                    questions
+                        .iter()
+                        .filter_map(|q| q.header.as_deref())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    questions[0].question.clone()
+                };
+                self.pending_requests
+                    .insert(request_id.to_owned(), req.clone());
+                return vec![Action::Ask {
+                    request_id: request_id.to_owned(),
+                    kind: "question".into(),
+                    summary,
+                    detail: req.clone(),
+                    questions,
+                }];
+            }
             let summary = req["description"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -746,6 +906,13 @@ impl Session {
             return Vec::new();
         };
         let mut out = Vec::new();
+        // Claude Code describes a tool's result in `tool_use_result`, one per message; it is
+        // only unambiguous when the message holds a single result.
+        let single = blocks
+            .iter()
+            .filter(|b| b["type"].as_str() == Some("tool_result"))
+            .count()
+            == 1;
         for block in blocks {
             if block["type"].as_str() != Some("tool_result") {
                 continue;
@@ -764,6 +931,16 @@ impl Session {
                 }));
             }
             let ok = block["is_error"] != Value::Bool(true);
+            if ok
+                && single
+                && let Some((path, diff)) =
+                    file_change(&msg["tool_use_result"], self.root.as_deref())
+            {
+                out.push(Action::Emit(Event::FileChanged {
+                    path,
+                    diff: Some(diff),
+                }));
+            }
             let result = if text.is_empty() {
                 None
             } else {
@@ -849,6 +1026,78 @@ impl Session {
     }
 }
 
+const MAX_QUESTIONS: usize = 8;
+const MAX_OPTIONS: usize = 16;
+const MAX_TEXT: usize = 4096;
+
+/// Parses Claude Code's `AskUserQuestion` `input` object into structured [`Question`]s.
+/// Returns `None` if the payload is empty, over kernel bounds, or malformed so the caller
+/// can fall back to a plain tool approval.
+pub fn extract_questions(input: &Value) -> Option<Vec<Question>> {
+    let items = input.get("questions")?.as_array()?;
+    if items.is_empty() || items.len() > MAX_QUESTIONS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let question = item.get("question")?.as_str()?.trim();
+        if question.is_empty() || question.len() > MAX_TEXT {
+            return None;
+        }
+        let header = item
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if header.as_ref().is_some_and(|h| h.len() > MAX_TEXT) {
+            return None;
+        }
+        let multi_select = item
+            .get("multiSelect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut options = Vec::new();
+        let mut seen_labels = HashSet::new();
+        if let Some(raw_opts) = item.get("options").and_then(Value::as_array) {
+            if raw_opts.len() > MAX_OPTIONS {
+                return None;
+            }
+            for opt in raw_opts {
+                let label = opt.get("label")?.as_str()?.trim();
+                if label.is_empty() || label.len() > MAX_TEXT {
+                    return None;
+                }
+                if !seen_labels.insert(label.to_owned()) {
+                    continue;
+                }
+                let description = opt
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if description.as_ref().is_some_and(|d| d.len() > MAX_TEXT) {
+                    return None;
+                }
+                options.push(QuestionOption {
+                    label: label.to_owned(),
+                    description,
+                });
+            }
+        }
+        out.push(Question {
+            id: format!("q{i}"),
+            header,
+            question: question.to_owned(),
+            options,
+            multi_select,
+            allow_other: true,
+        });
+    }
+    Some(out)
+}
+
 fn extract_slash_commands(value: &Value) -> Vec<SlashCommand> {
     let Some(items) = value.as_array() else {
         return Vec::new();
@@ -903,6 +1152,71 @@ fn extract_slash_commands(value: &Value) -> Vec<SlashCommand> {
         }
     }
     out
+}
+
+/// The file a successful edit changed (relative to `root`) and its unified diff, from Claude
+/// Code's `tool_use_result`. Edits report `filePath` and `structuredPatch` hunks; a created
+/// file (`type: "create"`) has no hunks, so its diff adds every line of `content`. Results
+/// without a file and a patch (reads, commands) give `None`.
+fn file_change(result: &Value, root: Option<&str>) -> Option<(String, String)> {
+    let path = relative(root, result["filePath"].as_str()?);
+    let hunks = result["structuredPatch"].as_array()?;
+    let created = result["type"].as_str() == Some("create");
+    let mut diff = String::new();
+    if created {
+        diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
+    } else {
+        diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+    }
+    let mut any = false;
+    for hunk in hunks {
+        let n = |k: &str| hunk[k].as_u64().unwrap_or(0);
+        let Some(lines) = hunk["lines"].as_array() else {
+            continue;
+        };
+        any = true;
+        diff.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            n("oldStart"),
+            n("oldLines"),
+            n("newStart"),
+            n("newLines")
+        ));
+        for line in lines.iter().filter_map(Value::as_str) {
+            diff.push_str(line);
+            diff.push('\n');
+        }
+    }
+    if !any {
+        let content = result["content"].as_str().filter(|_| created)?;
+        let lines: Vec<&str> = content.lines().collect();
+        if !lines.is_empty() {
+            diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+            for line in lines {
+                diff.push('+');
+                diff.push_str(line);
+                diff.push('\n');
+            }
+        }
+    }
+    Some((path, diff))
+}
+
+/// `path` relative to `root` with `/` separators, or unchanged when it is outside `root` (or
+/// there is none). Both separators are accepted, as Claude Code reports Windows paths with `\`.
+fn relative(root: Option<&str>, path: &str) -> String {
+    let sep = |c: char| c == '/' || c == '\\';
+    let Some(root) = root
+        .map(|r| r.trim_end_matches(sep))
+        .filter(|r| !r.is_empty())
+    else {
+        return path.to_owned();
+    };
+    path.strip_prefix(root)
+        .filter(|rest| rest.starts_with(sep))
+        .map(|rest| rest.trim_start_matches(sep).replace('\\', "/"))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or_else(|| path.to_owned())
 }
 
 fn is_limit_message(message: &str) -> bool {
@@ -1329,6 +1643,80 @@ mod tests {
         );
     }
 
+    /// A session in a prompt, rooted at `root`.
+    fn prompting_in(root: &str) -> Session {
+        let mut s = Session::new(Options {
+            root: Some(root.into()),
+            ..Options::default()
+        });
+        s.start();
+        s.on_line(
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{}}}"#,
+        );
+        s.prompt("edit");
+        s
+    }
+
+    fn file_changes(actions: &[Action]) -> Vec<(String, Option<String>)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Emit(Event::FileChanged { path, diff }) => {
+                    Some((path.clone(), diff.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    const EDIT_RESULT: &str = r#"{"filePath":"C:\\work\\src\\a.rs","structuredPatch":[{"oldStart":4,"oldLines":1,"newStart":4,"newLines":1,"lines":["-x","+y"]}]}"#;
+
+    #[test]
+    fn edits_report_windows_paths_relative_to_the_root() {
+        let mut s = prompting_in("C:\\work\\");
+        let out = s.on_line(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}},"tool_use_result":{EDIT_RESULT}}}"#
+        ));
+        assert_eq!(
+            file_changes(&out),
+            [(
+                "src/a.rs".to_owned(),
+                Some("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -4,1 +4,1 @@\n-x\n+y\n".to_owned())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_file_outside_the_root_keeps_its_absolute_path() {
+        assert_eq!(
+            relative(Some("/work"), "/workspace/a.rs"),
+            "/workspace/a.rs"
+        );
+        assert_eq!(relative(Some("/work/"), "/work/a.rs"), "a.rs");
+        assert_eq!(relative(Some("/work"), "/work"), "/work");
+        assert_eq!(relative(None, "/work/a.rs"), "/work/a.rs");
+    }
+
+    #[test]
+    fn failed_or_ambiguous_results_report_no_change() {
+        let mut s = prompting_in("C:\\work");
+        // A failed edit changed nothing.
+        let failed = s.on_line(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"no match"}}]}},"tool_use_result":{EDIT_RESULT}}}"#
+        ));
+        assert!(file_changes(&failed).is_empty());
+        // With two results in one message, `tool_use_result` cannot be matched to either.
+        let two = s.on_line(&format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t2","content":"ok"}},{{"type":"tool_result","tool_use_id":"t3","content":"ok"}}]}},"tool_use_result":{EDIT_RESULT}}}"#
+        ));
+        assert!(file_changes(&two).is_empty());
+        // A result without a patch (a read, a command) is not a change.
+        let read = s.on_line(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t4","content":"ok"}]},"tool_use_result":{"type":"text","file":{"filePath":"C:\\work\\a.rs"}}}"#,
+        );
+        assert!(file_changes(&read).is_empty());
+    }
+
     #[test]
     fn multi_message_turn_resets_text_and_handles_non_streamed_thinking() {
         let mut s = Session::new(Options::default());
@@ -1390,5 +1778,133 @@ mod tests {
                 Action::TurnDone,
             ]
         );
+    }
+
+    #[test]
+    fn ask_user_question_maps_to_ask_and_returns_updated_input_answers() {
+        let mut s = prompting_in("/workspace");
+        let req_line = json!({
+            "type": "control_request",
+            "request_id": "req-ask-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "display_name": "AskUserQuestion",
+                "requires_user_interaction": true,
+                "input": {
+                    "questions": [
+                        {
+                            "header": "Auth",
+                            "question": "Which auth method?",
+                            "multiSelect": false,
+                            "options": [
+                                { "label": "OAuth", "description": "Token based" },
+                                { "label": "API key", "description": "Static key" }
+                            ]
+                        },
+                        {
+                            "header": "Scopes",
+                            "question": "Which scopes?",
+                            "multiSelect": true,
+                            "options": [
+                                { "label": "read" },
+                                { "label": "write" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let actions = s.on_line(&req_line);
+        assert_eq!(actions.len(), 1);
+        let Action::Ask {
+            request_id,
+            kind,
+            summary,
+            detail,
+            questions,
+        } = &actions[0]
+        else {
+            panic!("expected Action::Ask, got {actions:?}");
+        };
+        assert_eq!(request_id, "req-ask-1");
+        assert_eq!(kind, "question");
+        assert_eq!(summary, "Auth, Scopes");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].id, "q0");
+        assert!(!questions[0].multi_select);
+        assert!(questions[0].allow_other);
+        assert_eq!(questions[1].id, "q1");
+        assert!(questions[1].multi_select);
+
+        let reply = s.answer_questions(
+            request_id,
+            detail,
+            QuestionResponse::Answered(vec![
+                QuestionAnswer {
+                    question: "q0".into(),
+                    values: vec!["OAuth".into()],
+                },
+                QuestionAnswer {
+                    question: "q1".into(),
+                    values: vec!["read".into(), "custom".into()],
+                },
+            ]),
+        );
+        let [Action::Write(line)] = reply.as_slice() else {
+            panic!("expected Write, got {reply:?}");
+        };
+        let written: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(written["type"], "control_response");
+        assert_eq!(written["response"]["request_id"], "req-ask-1");
+        let resp = &written["response"]["response"];
+        assert_eq!(resp["behavior"], "allow");
+        assert_eq!(
+            resp["updatedInput"]["answers"],
+            json!({
+                "Which auth method?": "OAuth",
+                "Which scopes?": "read, custom"
+            })
+        );
+        assert_eq!(
+            resp["updatedInput"]["questions"].as_array().unwrap().len(),
+            2
+        );
+
+        // Declined and cancelled paths.
+        let declined = s.answer_questions("req-ask-2", detail, QuestionResponse::Declined);
+        let [Action::Write(line)] = declined.as_slice() else {
+            panic!()
+        };
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["response"]["response"]["behavior"], "deny");
+
+        let cancelled = s.answer_questions("req-ask-3", detail, QuestionResponse::Cancelled);
+        let [Action::Write(line)] = cancelled.as_slice() else {
+            panic!()
+        };
+        let v: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["response"]["response"]["behavior"], "deny");
+        assert_eq!(v["response"]["response"]["interrupt"], true);
+    }
+
+    #[test]
+    fn malformed_ask_user_question_falls_back_to_plain_approval() {
+        let mut s = prompting_in("/workspace");
+        let req_line = json!({
+            "type": "control_request",
+            "request_id": "req-ask-bad",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "display_name": "AskUserQuestion",
+                "input": { "questions": [] }
+            }
+        })
+        .to_string();
+        let actions = s.on_line(&req_line);
+        assert!(matches!(actions.as_slice(), [Action::Approve { .. }]));
     }
 }

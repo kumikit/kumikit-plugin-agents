@@ -180,7 +180,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.12", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
+            json!({ "protocol": "0.20", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
         );
         c
     }
@@ -363,7 +363,7 @@ fn expected_kinds(path: &Path) -> Vec<String> {
     let log: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut out = vec!["turn.started".to_owned()];
     for e in log {
-        if e.get("approve").is_some() {
+        if e.get("approve").is_some() || e.get("ask").is_some() {
             out.extend([
                 "approval.requested".to_owned(),
                 "approval.resolved".to_owned(),
@@ -550,7 +550,9 @@ fn live_opencode() {
     live("opencode");
 }
 
-fn claude_recorded_decisions(transcript: &Path) -> Vec<&'static str> {
+fn claude_recorded_decisions(
+    transcript: &Path,
+) -> Vec<(&'static str, Option<serde_json::Map<String, Value>>)> {
     let mut out = Vec::new();
     for line in std::fs::read_to_string(transcript)
         .unwrap()
@@ -561,11 +563,13 @@ fn claude_recorded_decisions(transcript: &Path) -> Vec<&'static str> {
         let m = &e["message"];
         if e["from"] == "client" && m["type"] == "control_response" {
             let resp = &m["response"]["response"];
-            out.push(match resp["behavior"].as_str() {
+            let decision = match resp["behavior"].as_str() {
                 Some("allow") if resp.get("updatedPermissions").is_some() => "allow_always",
                 Some("allow") => "allow",
                 _ => "deny",
-            });
+            };
+            let answers = resp["updatedInput"]["answers"].as_object().cloned();
+            out.push((decision, answers));
         }
     }
     out
@@ -715,14 +719,33 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
             let e = core.event(&topic, deadline);
             let kind = e["kind"].as_str().unwrap().to_owned();
             if kind == "approval.requested" {
-                let answer = answers
+                let (decision, recorded_answers) = answers
                     .next()
                     .unwrap_or_else(|| panic!("{stem}: unexpected approval"));
-                let approval = e["data"]["approval"]["id"].clone();
-                core.call(
-                    "thread.respondApproval",
-                    json!({ "approval": approval, "decision": answer }),
-                );
+                let approval_obj = &e["data"]["approval"];
+                let approval = approval_obj["id"].clone();
+                let mut params = json!({ "approval": approval, "decision": decision });
+                if let Some(qs) = approval_obj["questions"].as_array()
+                    && !qs.is_empty()
+                    && let Some(map) = recorded_answers
+                {
+                    let form_answers: Vec<Value> = qs
+                        .iter()
+                        .map(|q| {
+                            let id = q["id"].as_str().unwrap();
+                            let text = q["question"].as_str().unwrap();
+                            let raw = map.get(text).and_then(Value::as_str).unwrap_or_default();
+                            let values: Vec<&str> = if q["multiSelect"].as_bool().unwrap_or(false) {
+                                raw.split(", ").collect()
+                            } else {
+                                vec![raw]
+                            };
+                            json!({ "question": id, "values": values })
+                        })
+                        .collect();
+                    params["answers"] = Value::Array(form_answers);
+                }
+                core.call("thread.respondApproval", params);
             }
             kinds.push(kind.clone());
             if kind == "turn.ended" {
