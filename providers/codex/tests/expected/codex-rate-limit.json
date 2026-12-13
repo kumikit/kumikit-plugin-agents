@@ -1,0 +1,56 @@
+[
+  {
+    "ready": "thread-1"
+  },
+  {
+    "commands": [
+      {
+        "description": "Switch the active model",
+        "hint": "<model-id>",
+        "name": "model"
+      },
+      {
+        "description": "Compact conversation history",
+        "name": "compact"
+      },
+      {
+        "description": "Review workspace changes",
+        "hint": "[base <branch> | commit <sha> | <instructions>]",
+        "name": "review"
+      },
+      {
+        "description": "Show Codex account and rate limit status",
+        "name": "status"
+      }
+    ],
+    "event": "commands_available"
+  },
+  {
+    "account": "user@example.invalid",
+    "account_url": "https://chatgpt.com/codex/settings/usage",
+    "event": "limits",
+    "plan": "Plus",
+    "windows": [
+      {
+        "id": "five-hour",
+        "label": "5 hours",
+        "resets_at": "2026-12-20T18:38:32Z",
+        "used_percent": 100.0
+      },
+      {
+        "id": "weekly",
+        "label": "Weekly",
+        "resets_at": "2026-12-26T18:38:32Z",
+        "used_percent": 42.0
+      }
+    ]
+  },
+  {
+    "event": "limit_reached",
+    "message": "Codex usage limit reached.",
+    "reset_at": "2026-12-20T18:38:32Z"
+  },
+  {
+    "failed": "You have reached your Codex usage limit."
+  }
+]

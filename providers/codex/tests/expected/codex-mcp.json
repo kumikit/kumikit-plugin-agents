@@ -1,0 +1,205 @@
+[
+  {
+    "ready": "thread-1"
+  },
+  {
+    "commands": [
+      {
+        "description": "Switch the active model",
+        "hint": "<model-id>",
+        "name": "model"
+      },
+      {
+        "description": "Compact conversation history",
+        "name": "compact"
+      },
+      {
+        "description": "Review workspace changes",
+        "hint": "[base <branch> | commit <sha> | <instructions>]",
+        "name": "review"
+      },
+      {
+        "description": "Show Codex account and rate limit status",
+        "name": "status"
+      }
+    ],
+    "event": "commands_available"
+  },
+  {
+    "cached_input_tokens": 10624,
+    "cost": null,
+    "event": "usage",
+    "input_tokens": 15421,
+    "models": [
+      {
+        "cached_input_tokens": 10624,
+        "input_tokens": 15421,
+        "model": "gpt-6-luna",
+        "output_tokens": 41
+      }
+    ],
+    "output_tokens": 41
+  },
+  {
+    "account": "user@example.invalid",
+    "account_url": "https://chatgpt.com/codex/settings/usage",
+    "event": "limits",
+    "plan": "Free",
+    "windows": [
+      {
+        "id": "monthly",
+        "label": "Monthly",
+        "resets_at": "2026-12-20T18:38:32Z",
+        "used_percent": 1.0
+      }
+    ]
+  },
+  {
+    "call": "item-4",
+    "event": "tool_started",
+    "input": {
+      "text": "ping"
+    },
+    "name": "kumikit/echo"
+  },
+  {
+    "approve": {
+      "kind": "tool",
+      "summary": "Allow the kumikit MCP server to run tool \"echo\"?"
+    }
+  },
+  {
+    "call": "item-4",
+    "chunk": "{\"echo\": \"ping\", \"hasToken\": true}",
+    "event": "tool_output"
+  },
+  {
+    "call": "item-4",
+    "event": "tool_finished",
+    "ok": true,
+    "result": "{\"echo\": \"ping\", \"hasToken\": true}"
+  },
+  {
+    "cached_input_tokens": 25856,
+    "cost": null,
+    "event": "usage",
+    "input_tokens": 30968,
+    "models": [
+      {
+        "cached_input_tokens": 25856,
+        "input_tokens": 30968,
+        "model": "gpt-6-luna",
+        "output_tokens": 72
+      }
+    ],
+    "output_tokens": 72
+  },
+  {
+    "account": "user@example.invalid",
+    "account_url": "https://chatgpt.com/codex/settings/usage",
+    "event": "limits",
+    "plan": "Free",
+    "windows": [
+      {
+        "id": "monthly",
+        "label": "Monthly",
+        "resets_at": "2026-12-20T18:38:32Z",
+        "used_percent": 1.0
+      }
+    ]
+  },
+  {
+    "event": "text_delta",
+    "text": "Output"
+  },
+  {
+    "event": "text_delta",
+    "text": ":"
+  },
+  {
+    "event": "text_delta",
+    "text": " `"
+  },
+  {
+    "event": "text_delta",
+    "text": "{\""
+  },
+  {
+    "event": "text_delta",
+    "text": "echo"
+  },
+  {
+    "event": "text_delta",
+    "text": "\":"
+  },
+  {
+    "event": "text_delta",
+    "text": " \""
+  },
+  {
+    "event": "text_delta",
+    "text": "ping"
+  },
+  {
+    "event": "text_delta",
+    "text": "\","
+  },
+  {
+    "event": "text_delta",
+    "text": " \""
+  },
+  {
+    "event": "text_delta",
+    "text": "has"
+  },
+  {
+    "event": "text_delta",
+    "text": "Token"
+  },
+  {
+    "event": "text_delta",
+    "text": "\":"
+  },
+  {
+    "event": "text_delta",
+    "text": " true"
+  },
+  {
+    "event": "text_delta",
+    "text": "}`"
+  },
+  {
+    "cached_input_tokens": 41216,
+    "cost": null,
+    "event": "usage",
+    "input_tokens": 46593,
+    "models": [
+      {
+        "cached_input_tokens": 41216,
+        "input_tokens": 46593,
+        "model": "gpt-6-luna",
+        "output_tokens": 91
+      }
+    ],
+    "output_tokens": 91
+  },
+  {
+    "account": "user@example.invalid",
+    "account_url": "https://chatgpt.com/codex/settings/usage",
+    "event": "limits",
+    "plan": "Free",
+    "windows": [
+      {
+        "id": "monthly",
+        "label": "Monthly",
+        "resets_at": "2026-12-20T18:38:32Z",
+        "used_percent": 1.0
+      }
+    ]
+  },
+  {
+    "event": "text_done",
+    "text": "Output: `{\"echo\": \"ping\", \"hasToken\": true}`"
+  },
+  "turn_done"
+]
