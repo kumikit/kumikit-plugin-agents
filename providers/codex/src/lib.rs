@@ -1,0 +1,778 @@
+//! `kumikit.provider-codex`: runs OpenAI Codex CLI directly over its `codex app-server`
+//! stdio JSON-RPC protocol (`docs/spec/05-providers.md`).
+//!
+//! Each session runs in its own WASM instance (ADR 0010). [`stream`] holds the protocol
+//! translation free of I/O and is tested natively against recorded transcripts.
+
+pub mod config;
+pub mod stream;
+pub mod usage;
+
+use std::cell::RefCell;
+
+use kumikit_provider::{
+    Child, Decision, Error, ErrorCode, Event, Model, Plugin, Provider, ProviderRef, SessionConfig,
+    SpawnRequest, UserInput, events, models, process, questions as provider_questions,
+    session as provider_session, steering, take_line, usage as provider_usage,
+};
+use serde_json::{Value, json};
+
+use crate::config::{Config, McpServerSpec, PermissionMode};
+use crate::stream::{
+    Action, Attachment, EffortChoice, Options, Session, extract_models, supports_steer,
+};
+use crate::usage::{AccountStatus, Limits, parse_account_response, parse_rate_limits_response};
+
+fn split_attachments(raw: &str) -> (String, Vec<Attachment>) {
+    const MARKER: &str = "[kumikit-attachments:";
+    let Some(idx) = raw.rfind(MARKER) else {
+        return (raw.to_owned(), Vec::new());
+    };
+    let rest = &raw[idx + MARKER.len()..];
+    let Some(end) = rest.find(']') else {
+        return (raw.to_owned(), Vec::new());
+    };
+    let manifest_path = &rest[..end];
+    let Ok(manifest_text) = std::fs::read_to_string(manifest_path) else {
+        return (raw.to_owned(), Vec::new());
+    };
+    let Ok(manifest) = serde_json::from_str::<Value>(&manifest_text) else {
+        return (raw.to_owned(), Vec::new());
+    };
+    let Some(items) = manifest["attachments"].as_array() else {
+        return (raw.to_owned(), Vec::new());
+    };
+    let attachments: Vec<Attachment> = items
+        .iter()
+        .filter_map(|item| {
+            Some(Attachment {
+                name: item["name"].as_str()?.to_owned(),
+                mime_type: item["mimeType"].as_str()?.to_owned(),
+                host_path: item["hostPath"].as_str()?.to_owned(),
+                data: item["data"].as_str().map(str::to_owned),
+            })
+        })
+        .collect();
+    let clean = raw[..idx].trim_end_matches('\n').to_owned();
+    (clean, attachments)
+}
+
+struct Codex;
+
+struct State {
+    session: Session,
+    child: Child,
+    buf: Vec<u8>,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn err(code: ErrorCode, message: impl Into<String>) -> Error {
+    Error::new(code, message)
+}
+
+fn is_cancelled(e: &Error) -> bool {
+    e.code == ErrorCode::Cancelled
+}
+
+fn wit_event(e: stream::Event) -> Event {
+    use stream::Event as S;
+    let json = |v: &Value| v.to_string();
+    match e {
+        S::TextDelta { text } => Event::TextDelta(text),
+        S::TextDone { text } => Event::TextDone(text),
+        S::ReasoningDelta { text } => Event::ReasoningDelta(text),
+        S::ToolStarted { call, name, input } => Event::ToolStarted(events::ToolStarted {
+            call,
+            name,
+            input: json(&input),
+        }),
+        S::ToolOutput { call, chunk } => Event::ToolOutput(events::ToolOutput { call, chunk }),
+        S::ToolFinished { call, ok, result } => Event::ToolFinished(events::ToolFinished {
+            call,
+            ok,
+            result: result.as_ref().map(json),
+        }),
+        S::FileChanged { path, diff } => Event::FileChanged(events::FileChanged { path, diff }),
+        S::Usage {
+            input_tokens,
+            output_tokens,
+            cost,
+            ..
+        } => Event::Usage(events::Usage {
+            input_tokens,
+            output_tokens,
+            cost,
+        }),
+        S::Plugin { kind, data } => Event::Plugin(events::PluginEvent {
+            kind,
+            data: json(&data),
+        }),
+        S::Limits(_) | S::CommandsAvailable { .. } | S::LimitReached { .. } => {
+            Event::Plugin(events::PluginEvent {
+                kind: "codex.session".into(),
+                data: "null".into(),
+            })
+        }
+    }
+}
+
+fn wit_limits(l: Limits) -> provider_usage::Limits {
+    provider_usage::Limits {
+        plan: l.plan,
+        account: l.account,
+        account_url: l.account_url,
+        windows: l
+            .windows
+            .into_iter()
+            .map(|w| provider_usage::LimitWindow {
+                id: w.id,
+                label: w.label,
+                group: w.group,
+                used_percent: w.used_percent,
+                resets_at: w.resets_at,
+                model: w.model,
+            })
+            .collect(),
+    }
+}
+
+enum Stop {
+    Ready(String),
+    TurnDone,
+}
+
+enum Input {
+    Line(String),
+    Steer(UserInput),
+    Eof,
+}
+
+impl State {
+    fn read_next(&mut self) -> Result<Input, Error> {
+        loop {
+            if let Some(line) = take_line(&mut self.buf, false) {
+                return Ok(Input::Line(String::from_utf8_lossy(&line).into_owned()));
+            }
+            if self.session.is_prompting() && self.session.steer_supported() {
+                match steering::read_stdout(&self.child, 64 * 1024)? {
+                    steering::Read::Stdout(chunk) => self.buf.extend_from_slice(&chunk),
+                    steering::Read::Input(input) => return Ok(Input::Steer(input)),
+                    steering::Read::Eof => {
+                        return Ok(match take_line(&mut self.buf, true) {
+                            Some(l) => Input::Line(String::from_utf8_lossy(&l).into_owned()),
+                            None => Input::Eof,
+                        });
+                    }
+                }
+            } else {
+                match self.child.read_stdout(64 * 1024)? {
+                    Some(chunk) => self.buf.extend_from_slice(&chunk),
+                    None => {
+                        return Ok(match take_line(&mut self.buf, true) {
+                            Some(l) => Input::Line(String::from_utf8_lossy(&l).into_owned()),
+                            None => Input::Eof,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, mut queue: Vec<Action>) -> Result<Stop, Error> {
+        queue.reverse();
+        let mut cancelled = false;
+        loop {
+            let Some(action) = queue.pop() else {
+                match self.read_next() {
+                    Ok(Input::Line(l)) => {
+                        queue.extend(self.session.on_line(&l).into_iter().rev());
+                    }
+                    Ok(Input::Steer(input)) => {
+                        queue.extend(self.session.steer(&input.text).into_iter().rev());
+                    }
+                    Ok(Input::Eof) => return Err(err(ErrorCode::Io, "Codex app-server exited")),
+                    Err(e) if is_cancelled(&e) => {
+                        cancelled = true;
+                        queue.extend(self.session.cancel().into_iter().rev());
+                    }
+                    Err(e) => return Err(e),
+                }
+                continue;
+            };
+            match action {
+                Action::Write(mut line) => {
+                    line.push('\n');
+                    self.child.write_stdin(line.as_bytes())?;
+                }
+                Action::Emit(stream::Event::CommandsAvailable { commands }) => {
+                    let list: Vec<provider_session::CommandInfo> = commands
+                        .into_iter()
+                        .map(|c| provider_session::CommandInfo {
+                            name: c.name,
+                            description: c.description,
+                            hint: c.hint,
+                        })
+                        .collect();
+                    match provider_session::emit_commands(&list) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(stream::Event::LimitReached { reset_at, message }) => {
+                    match provider_session::emit_limit(reset_at.as_deref(), &message) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(stream::Event::Limits(limits)) => {
+                    match provider_usage::emit_limits(&wit_limits(limits)) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(stream::Event::Usage { models, .. }) if !models.is_empty() => {
+                    let list: Vec<provider_usage::ModelUsage> = models
+                        .into_iter()
+                        .map(|m| provider_usage::ModelUsage {
+                            model: m.model,
+                            input_tokens: m.input_tokens,
+                            output_tokens: m.output_tokens,
+                            cached_input_tokens: m.cached_input_tokens,
+                            cost: m.cost,
+                        })
+                        .collect();
+                    match provider_usage::emit_turn_usage(&list) {
+                        Ok(()) => {}
+                        Err(_) if cancelled => {}
+                        Err(e) if is_cancelled(&e) => {
+                            cancelled = true;
+                            queue.extend(self.session.cancel().into_iter().rev());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Action::Emit(e) => match events::emit(&wit_event(e)) {
+                    Ok(()) => {}
+                    Err(_) if cancelled => {}
+                    Err(e) if is_cancelled(&e) => {
+                        cancelled = true;
+                        queue.extend(self.session.cancel().into_iter().rev());
+                    }
+                    Err(e) => return Err(e),
+                },
+                Action::Approve {
+                    request_id,
+                    kind,
+                    summary,
+                    detail,
+                } => {
+                    let decision = if cancelled {
+                        stream::Decision::Cancelled
+                    } else {
+                        match events::request_approval(&kind, &summary, Some(&detail.to_string())) {
+                            Ok(Decision::Allow) => stream::Decision::Allow,
+                            Ok(Decision::AllowAlways) => stream::Decision::AllowAlways,
+                            Ok(Decision::Deny) => stream::Decision::Deny,
+                            Err(e) if is_cancelled(&e) => {
+                                cancelled = true;
+                                queue.extend(self.session.cancel().into_iter().rev());
+                                stream::Decision::Cancelled
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    queue.extend(self.session.decide(&request_id, decision).into_iter().rev());
+                }
+                Action::Ask {
+                    request_id,
+                    kind,
+                    summary,
+                    detail,
+                    questions,
+                } => {
+                    let response = if cancelled {
+                        stream::QuestionResponse::Cancelled
+                    } else {
+                        let wit_qs: Vec<provider_questions::Question> = questions
+                            .into_iter()
+                            .map(|q| provider_questions::Question {
+                                id: q.id,
+                                header: q.header,
+                                question: q.question,
+                                options: q
+                                    .options
+                                    .into_iter()
+                                    .map(|o| provider_questions::QuestionOption {
+                                        label: o.label,
+                                        description: o.description,
+                                    })
+                                    .collect(),
+                                multi_select: q.multi_select,
+                                allow_other: q.allow_other,
+                            })
+                            .collect();
+                        match provider_questions::ask(
+                            &kind,
+                            &summary,
+                            Some(&detail.to_string()),
+                            &wit_qs,
+                        ) {
+                            Ok(provider_questions::Response::Answered(answers)) => {
+                                stream::QuestionResponse::Answered(
+                                    answers
+                                        .into_iter()
+                                        .map(|a| stream::QuestionAnswer {
+                                            question: a.question,
+                                            values: a.values,
+                                        })
+                                        .collect(),
+                                )
+                            }
+                            Ok(provider_questions::Response::Declined) => {
+                                stream::QuestionResponse::Declined
+                            }
+                            Err(e) if is_cancelled(&e) => {
+                                cancelled = true;
+                                queue.extend(self.session.cancel().into_iter().rev());
+                                stream::QuestionResponse::Cancelled
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    queue.extend(
+                        self.session
+                            .answer_questions(&request_id, response)
+                            .into_iter()
+                            .rev(),
+                    );
+                }
+                Action::Ready { session } => return Ok(Stop::Ready(session)),
+                Action::TurnDone => return Ok(Stop::TurnDone),
+                Action::Failed(m) => return Err(err(ErrorCode::Internal, m)),
+            }
+        }
+    }
+}
+
+/// Short-lived JSON-RPC helper for `list-models` and `read-limits` probes.
+struct ProbeClient {
+    child: Child,
+    buf: Vec<u8>,
+    next_id: u64,
+}
+
+impl ProbeClient {
+    fn spawn(cfg: &Config) -> Result<Self, Error> {
+        let child = process::spawn(&SpawnRequest {
+            program: cfg.command.clone(),
+            args: cfg.app_server_args(),
+            cwd: None,
+            env: cfg.spawn_env(None),
+            secret_env: cfg.secret_env.clone().into_iter().collect(),
+        })?;
+        Ok(Self {
+            child,
+            buf: Vec::new(),
+            next_id: 0,
+        })
+    }
+
+    fn write_json(&mut self, v: &Value) -> Result<(), Error> {
+        let mut s = v.to_string();
+        s.push('\n');
+        self.child.write_stdin(s.as_bytes())
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, Error> {
+        loop {
+            if let Some(line) = take_line(&mut self.buf, false) {
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            match self.child.read_stdout(64 * 1024)? {
+                Some(chunk) => self.buf.extend_from_slice(&chunk),
+                None => {
+                    return Ok(take_line(&mut self.buf, true)
+                        .map(|l| String::from_utf8_lossy(&l).into_owned()));
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write_json(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        for _ in 0..256 {
+            let Some(line) = self.read_line()? else {
+                return Err(err(ErrorCode::Io, "Codex app-server exited"));
+            };
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg["id"].as_u64() == Some(id) {
+                if let Some(e) = msg.get("error") {
+                    let message = e["message"]
+                        .as_str()
+                        .unwrap_or("Codex request failed")
+                        .to_owned();
+                    return Err(err(ErrorCode::Internal, message));
+                }
+                return Ok(msg["result"].clone());
+            }
+        }
+        Err(err(ErrorCode::Io, "Codex app-server did not answer"))
+    }
+
+    fn initialize(&mut self) -> Result<Value, Error> {
+        let res = self.call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "kumikit",
+                    "title": "Kumikit",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": null,
+            }),
+        )?;
+        self.write_json(&json!({ "method": "initialized" }))?;
+        Ok(res)
+    }
+
+    fn close(self) {
+        self.child.close_stdin();
+        self.child.kill();
+    }
+}
+
+fn config(provider: &ProviderRef) -> Result<Config, Error> {
+    Config::from_option(provider.config.as_deref()).map_err(|e| err(ErrorCode::InvalidArgument, e))
+}
+
+fn effort_label(level: &str) -> String {
+    match level {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Builds the Kumikit model settings (`effort`) for a Codex model from its
+/// `supportedReasoningEfforts` and `defaultReasoningEffort`.
+pub fn codex_model_options(
+    supported: &[EffortChoice],
+    default_effort: Option<&str>,
+) -> Vec<models::ModelOption> {
+    if supported.is_empty() {
+        return Vec::new();
+    }
+    let values: Vec<models::OptionValue> = supported
+        .iter()
+        .map(|e| models::OptionValue {
+            value: e.value.clone(),
+            label: effort_label(&e.value),
+            description: e.description.clone(),
+        })
+        .collect();
+    let default = default_effort
+        .filter(|d| supported.iter().any(|e| e.value == *d))
+        .map(str::to_owned);
+    vec![models::ModelOption {
+        id: "effort".into(),
+        label: "Effort".into(),
+        kind: Some("effort".into()),
+        values,
+        default,
+    }]
+}
+
+/// Probes a short-lived `codex app-server --stdio` for its model catalog (`model/list`).
+fn probe_models(cfg: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)>> {
+    let mut client = ProbeClient::spawn(cfg).ok()?;
+    let init = match client.initialize() {
+        Ok(v) => v,
+        Err(_) => {
+            client.close();
+            return None;
+        }
+    };
+    let can_steer = supports_steer(&init);
+
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..16 {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let Ok(resp) = client.call("model/list", params) else {
+            break;
+        };
+        let (page, next) = extract_models(&resp);
+        for m in page {
+            if !all
+                .iter()
+                .any(|existing: &stream::DiscoveredModel| existing.id == m.id)
+            {
+                all.push(m);
+            }
+        }
+        if next.is_none() {
+            break;
+        }
+        cursor = next;
+    }
+    client.close();
+
+    if all.is_empty() {
+        return None;
+    }
+    if let Some(pos) = all.iter().position(|m| m.is_default)
+        && pos > 0
+    {
+        let item = all.remove(pos);
+        all.insert(0, item);
+    }
+
+    Some(
+        all.into_iter()
+            .map(|m| {
+                let mut caps = vec![
+                    "tools".into(),
+                    "approvals".into(),
+                    "reasoning".into(),
+                    "resume".into(),
+                    "plan-mode".into(),
+                ];
+                if m.supports_images {
+                    caps.push("images".into());
+                }
+                if can_steer {
+                    caps.push("steer".into());
+                }
+                let opts = codex_model_options(&m.supported_efforts, m.default_effort.as_deref());
+                (
+                    Model {
+                        id: m.id,
+                        label: m.label,
+                        capabilities: caps,
+                    },
+                    opts,
+                )
+            })
+            .collect(),
+    )
+}
+
+impl Plugin for Codex {
+    fn activate() -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn deactivate() {
+        STATE.with(|s| {
+            if let Some(state) = s.borrow_mut().take() {
+                state.child.kill();
+            }
+        });
+    }
+}
+
+impl Provider for Codex {
+    fn list_models(provider: ProviderRef) -> Result<Vec<Model>, Error> {
+        let cfg = config(&provider)?;
+        if !cfg.models.is_empty() {
+            return Ok(cfg
+                .fallback_models()
+                .into_iter()
+                .map(|m| Model {
+                    id: m.id,
+                    label: m.label,
+                    capabilities: m.capabilities,
+                })
+                .collect());
+        }
+        if let Some(probed) = probe_models(&cfg) {
+            let mut out = Vec::with_capacity(probed.len());
+            for (model, opts) in probed {
+                if !opts.is_empty() {
+                    models::set_options(&model.id, &opts)?;
+                }
+                out.push(model);
+            }
+            return Ok(out);
+        }
+        Ok(cfg
+            .fallback_models()
+            .into_iter()
+            .map(|m| Model {
+                id: m.id,
+                label: m.label,
+                capabilities: m.capabilities,
+            })
+            .collect())
+    }
+
+    fn start_session(provider: ProviderRef, cfg: SessionConfig) -> Result<String, Error> {
+        let config = config(&provider)?;
+        let mcp = cfg.mcp_server.map(|m| McpServerSpec {
+            name: m.name,
+            command: m.command,
+            args: m.args,
+            env: m.env,
+        });
+        let permission_mode = PermissionMode::from_option(
+            cfg.options
+                .iter()
+                .find(|(k, _)| k == "permission-mode")
+                .map(|(_, v)| v.as_str()),
+        );
+        let effort = models::chosen(&cfg.options, "effort").map(str::to_owned);
+        let child = process::spawn(&SpawnRequest {
+            program: config.command.clone(),
+            args: config.app_server_args(),
+            cwd: None,
+            env: config.spawn_env(mcp.as_ref()),
+            secret_env: config.secret_env.clone().into_iter().collect(),
+        })?;
+        let mut state = State {
+            session: Session::new(Options {
+                cwd: cfg.workspace_root,
+                model: (!cfg.model.is_empty()).then_some(cfg.model),
+                effort,
+                resume: cfg.resume,
+                permission_mode,
+                mcp,
+                client_version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            child,
+            buf: Vec::new(),
+        };
+        let start = state.session.start();
+        let id = match state.run(start) {
+            Ok(Stop::Ready(id)) => id,
+            Ok(Stop::TurnDone) => {
+                state.child.close_stdin();
+                state.child.kill();
+                return Err(err(ErrorCode::Internal, "unexpected turn end"));
+            }
+            Err(e) => {
+                state.child.close_stdin();
+                state.child.kill();
+                return Err(e);
+            }
+        };
+        STATE.with(|s| *s.borrow_mut() = Some(state));
+        Ok(id)
+    }
+
+    fn send(_session: String, input: UserInput) -> Result<(), Error> {
+        STATE.with(|s| {
+            let mut guard = s.borrow_mut();
+            let state = guard
+                .as_mut()
+                .ok_or_else(|| err(ErrorCode::Conflict, "no session is open"))?;
+            let (text, attachments) = split_attachments(&input.text);
+            let prompt = state.session.prompt_with_attachments(&text, &attachments);
+            state.run(prompt).map(|_| ())
+        })
+    }
+
+    fn end_session(_session: String) {
+        STATE.with(|s| {
+            if let Some(state) = s.borrow_mut().take() {
+                state.child.close_stdin();
+                state.child.kill();
+            }
+        });
+    }
+}
+
+impl provider_usage::LimitsReader for Codex {
+    fn read_limits(provider: ProviderRef) -> Result<Option<provider_usage::Limits>, Error> {
+        let cfg = config(&provider)?;
+        let mut client = ProbeClient::spawn(&cfg)?;
+        let res = (|| -> Result<Option<provider_usage::Limits>, Error> {
+            let _ = client.initialize()?;
+            let acct_resp = client.call("account/read", json!({}))?;
+            let acct_info = match parse_account_response(&acct_resp) {
+                AccountStatus::SignedOut => return Ok(None),
+                AccountStatus::SignedIn(info) => info,
+            };
+            let limits_resp = client.call("account/rateLimits/read", json!({}))?;
+            let Some(limits) = parse_rate_limits_response(&limits_resp, Some(&acct_info)) else {
+                return Ok(None);
+            };
+            Ok(Some(wit_limits(limits)))
+        })();
+        client.close();
+        res
+    }
+}
+
+kumikit_provider::export_provider!(Codex);
+kumikit_provider::export_limits_reader!(Codex);
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_effort_model_option_with_default_preselected() {
+        let choices = vec![
+            EffortChoice {
+                value: "low".into(),
+                description: Some("Fast".into()),
+            },
+            EffortChoice {
+                value: "medium".into(),
+                description: Some("Balanced".into()),
+            },
+            EffortChoice {
+                value: "xhigh".into(),
+                description: Some("Deep".into()),
+            },
+        ];
+        let opts = codex_model_options(&choices, Some("medium"));
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].id, "effort");
+        assert_eq!(opts[0].kind.as_deref(), Some("effort"));
+        assert_eq!(opts[0].default.as_deref(), Some("medium"));
+        assert_eq!(opts[0].values[2].label, "Extra high");
+        assert_eq!(opts[0].values[0].description.as_deref(), Some("Fast"));
+    }
+}
