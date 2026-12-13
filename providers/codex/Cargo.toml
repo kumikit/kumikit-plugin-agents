@@ -1,0 +1,20 @@
+[package]
+name = "kumikit-provider-codex"
+description = "OpenAI Codex CLI provider plugin for Kumikit over the app-server stdio protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+kumikit-provider.workspace = true
+serde.workspace = true
+serde_json.workspace = true

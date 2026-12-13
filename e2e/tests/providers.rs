@@ -1151,3 +1151,274 @@ fn live_antigravity_limits() {
     );
     assert!(refreshed["observedAt"].is_string(), "{refreshed}");
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let codex_dir = root.join("providers/codex");
+    let codex_wasm = root.join("target/wasm32-wasip2/release/kumikit_provider_codex.wasm");
+    assert!(
+        codex_wasm.is_file(),
+        "{} is missing: run `cargo build --target wasm32-wasip2 --release -p kumikit-provider-codex`",
+        codex_wasm.display()
+    );
+    let fake_server = root.join("harness/fake-codex-app-server.py");
+    assert!(fake_server.is_file(), "missing {}", fake_server.display());
+
+    let bin_dir = TempDir::new().unwrap();
+    write_fake_bin(
+        bin_dir.path(),
+        "codex",
+        &format!(
+            "#!/bin/sh\nexec python3 \"{}\" \"$@\"\n",
+            fake_server.display()
+        ),
+    );
+
+    let mut core = Core::start(&bins, Some(bin_dir.path()));
+    let ws = core.open_workspace();
+
+    // 1. Pack, install and enable kumikit.provider-codex as published.
+    let manifest = codex_dir.join("plugin.toml");
+    let readme = codex_dir.join("README.md");
+    let icon = codex_dir.join("icon.svg");
+    let installed = core.install_files(
+        &bins,
+        "provider-codex",
+        &[
+            ("plugin.toml", &manifest),
+            ("README.md", &readme),
+            ("icon.svg", &icon),
+            ("plugin.wasm", &codex_wasm),
+        ],
+    );
+    assert_eq!(installed["id"], "kumikit.provider-codex");
+
+    let plist = core.call("provider.list", json!({}));
+    let entry = plist["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kumikit.provider-codex/codex")
+        .unwrap();
+    assert!(
+        entry["icon"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,")),
+        "provider-codex icon missing: {entry}"
+    );
+    assert_eq!(entry["readsLimits"], true, "{entry}");
+
+    // 2. Discover models with effort option and default preselected, plus steer capability.
+    let models = core.call(
+        "provider.models",
+        json!({ "provider": "kumikit.provider-codex/codex" }),
+    );
+    let first = &models["models"][0];
+    assert_eq!(first["id"], "gpt-6-luna", "{models}");
+    assert!(
+        first["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "steer") && c.iter().any(|x| x == "images")),
+        "provider-codex models must report steer and images: {models}"
+    );
+    let effort = first["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "effort" && o["kind"] == "effort")
+        .expect("missing effort option");
+    assert_eq!(effort["default"], "medium", "{effort}");
+
+    // 3. On-demand plan limits reader (`account/rateLimits/read`).
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-codex/codex" }),
+    );
+    let rwin = refreshed["limits"]["windows"].as_array().unwrap();
+    assert_eq!(rwin.len(), 2, "{refreshed}");
+    assert_eq!(rwin[0]["label"], "5 hours");
+    assert!((rwin[0]["usedPercent"].as_f64().unwrap() - 35.0).abs() < 0.1);
+    assert_eq!(rwin[1]["label"], "Weekly");
+    assert!((rwin[1]["usedPercent"].as_f64().unwrap() - 52.0).abs() < 0.1);
+
+    // 4. End-to-end turn with command approval, file change, usage, and pushed limits.
+    let created = core.call(
+        "thread.create",
+        json!({
+            "workspace": ws,
+            "provider": "kumikit.provider-codex/codex",
+            "model": "gpt-6-luna",
+            "options": { "effort": "high" },
+        }),
+    );
+    assert_eq!(created["thread"]["options"]["effort"], "high");
+    let thread = created["thread"]["id"].as_str().unwrap().to_owned();
+    let topic = format!("thread:{thread}");
+    core.call("events.subscribe", json!({ "topic": topic, "after": 0 }));
+    core.call(
+        "thread.send",
+        json!({ "thread": thread, "input": { "text": "run echo hello" } }),
+    );
+    let deadline = Instant::now() + DEADLINE;
+    let mut kinds = Vec::new();
+    let mut final_text = String::new();
+    let mut saw_file_change = false;
+    loop {
+        let e = core.event(&topic, deadline);
+        let kind = e["kind"].as_str().unwrap().to_owned();
+        if kind == "approval.requested" {
+            assert_eq!(e["data"]["approval"]["kind"], "command", "{e}");
+            let approval = e["data"]["approval"]["id"].clone();
+            core.call(
+                "thread.respondApproval",
+                json!({ "approval": approval, "decision": "allow" }),
+            );
+        } else if kind == "file.changed" {
+            assert_eq!(e["data"]["path"], "hello.txt", "{e}");
+            saw_file_change = true;
+        } else if kind == "text.done" {
+            final_text = e["data"]["text"].as_str().unwrap_or_default().to_owned();
+        }
+        kinds.push(kind.clone());
+        if kind == "turn.ended" {
+            assert_eq!(e["data"]["outcome"], "done", "{e}");
+            break;
+        }
+    }
+    assert!(saw_file_change, "expected file.changed event: {kinds:?}");
+    assert_eq!(final_text, "Ran echo hello.");
+    assert!(
+        kinds.contains(&"commands.available".to_owned()),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"approval.requested".to_owned()),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&"approval.resolved".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"tool.started".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"tool.output".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"tool.finished".to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&"usage".to_owned()), "{kinds:?}");
+
+    // Pushed account/rateLimits/updated replaced the snapshot with 22% / 48%.
+    let limits = core.call(
+        "usage.limits",
+        json!({ "provider": "kumikit.provider-codex/codex" }),
+    );
+    let snap = &limits["providers"][0]["limits"];
+    assert_eq!(snap["plan"], "Plus");
+    assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 22.0).abs() < 0.1);
+
+    // 5. Mid-turn steering through `turn/steer`.
+    core.call(
+        "thread.send",
+        json!({ "thread": thread, "input": { "text": "steer-test" } }),
+    );
+    loop {
+        let e = core.event(&topic, deadline);
+        if e["kind"] == "text.delta" && e["data"]["text"] == "working" {
+            break;
+        }
+    }
+    let steered = core.call(
+        "thread.steer",
+        json!({ "thread": thread, "input": { "text": "go left" } }),
+    );
+    assert_eq!(steered["status"], "accepted", "{steered}");
+    let mut saw_steered = false;
+    let mut steered_text = String::new();
+    loop {
+        let e = core.event(&topic, deadline);
+        match e["kind"].as_str() {
+            Some("input.steered") => saw_steered = true,
+            Some("text.done") => {
+                steered_text = e["data"]["text"].as_str().unwrap_or_default().to_owned()
+            }
+            Some("turn.ended") => {
+                assert_eq!(e["data"]["outcome"], "done", "{e}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_steered, "expected input.steered event");
+    assert_eq!(steered_text, "steered ok");
+}
+
+#[test]
+#[ignore = "live: needs OpenAI Codex CLI (`codex`) and its sign-in"]
+fn live_codex() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let codex_dir = root.join("providers/codex");
+    let codex_wasm = root.join("target/wasm32-wasip2/release/kumikit_provider_codex.wasm");
+    let mut core = Core::start(&bins, None);
+    let manifest = codex_dir.join("plugin.toml");
+    let readme = codex_dir.join("README.md");
+    let icon = codex_dir.join("icon.svg");
+    core.install_files(
+        &bins,
+        "provider-codex",
+        &[
+            ("plugin.toml", &manifest),
+            ("README.md", &readme),
+            ("icon.svg", &icon),
+            ("plugin.wasm", &codex_wasm),
+        ],
+    );
+    let ws = core.open_workspace();
+    let topic = core.send(
+        &ws,
+        "kumikit.provider-codex/codex",
+        "Reply with exactly the words: hello from kumikit. Do not use any tools.",
+    );
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut text = String::new();
+    loop {
+        let e = core.event(&topic, deadline);
+        match e["kind"].as_str() {
+            Some("text.done") => text = e["data"]["text"].as_str().unwrap_or_default().to_owned(),
+            Some("turn.ended") => {
+                assert_eq!(e["data"]["outcome"], "done", "{e}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        text.to_lowercase().contains("hello from kumikit"),
+        "codex said {text:?}"
+    );
+}
+
+#[test]
+#[ignore = "live: reads Codex plan limits with your sign-in"]
+fn live_codex_limits() {
+    let bins = Bins::locate();
+    let root = repo_root();
+    let codex_dir = root.join("providers/codex");
+    let codex_wasm = root.join("target/wasm32-wasip2/release/kumikit_provider_codex.wasm");
+    let mut core = Core::start(&bins, None);
+    let manifest = codex_dir.join("plugin.toml");
+    let readme = codex_dir.join("README.md");
+    let icon = codex_dir.join("icon.svg");
+    core.install_files(
+        &bins,
+        "provider-codex",
+        &[
+            ("plugin.toml", &manifest),
+            ("README.md", &readme),
+            ("icon.svg", &icon),
+            ("plugin.wasm", &codex_wasm),
+        ],
+    );
+    let refreshed = core.call(
+        "usage.refresh",
+        json!({ "provider": "kumikit.provider-codex/codex" }),
+    );
+    assert!(refreshed["observed"].is_string(), "{refreshed}");
+}

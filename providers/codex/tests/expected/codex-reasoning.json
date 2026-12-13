@@ -1,0 +1,82 @@
+[
+  {
+    "ready": "thread-1"
+  },
+  {
+    "commands": [
+      {
+        "description": "Switch the active model",
+        "hint": "<model-id>",
+        "name": "model"
+      },
+      {
+        "description": "Compact conversation history",
+        "name": "compact"
+      },
+      {
+        "description": "Review workspace changes",
+        "hint": "[base <branch> | commit <sha> | <instructions>]",
+        "name": "review"
+      },
+      {
+        "description": "Show Codex account and rate limit status",
+        "name": "status"
+      }
+    ],
+    "event": "commands_available"
+  },
+  {
+    "event": "reasoning_delta",
+    "text": "Breaking down 37 * 43 into 37 * 40 + 37 * 3."
+  },
+  {
+    "event": "reasoning_delta",
+    "text": "\n\n"
+  },
+  {
+    "event": "reasoning_delta",
+    "text": "1480 + 111 = 1591."
+  },
+  {
+    "event": "text_delta",
+    "text": "159"
+  },
+  {
+    "event": "text_delta",
+    "text": "1"
+  },
+  {
+    "cached_input_tokens": 10624,
+    "cost": null,
+    "event": "usage",
+    "input_tokens": 15437,
+    "models": [
+      {
+        "cached_input_tokens": 10624,
+        "input_tokens": 15437,
+        "model": "gpt-6-luna",
+        "output_tokens": 39
+      }
+    ],
+    "output_tokens": 39
+  },
+  {
+    "account": "user@example.invalid",
+    "account_url": "https://chatgpt.com/codex/settings/usage",
+    "event": "limits",
+    "plan": "Free",
+    "windows": [
+      {
+        "id": "monthly",
+        "label": "Monthly",
+        "resets_at": "2026-12-20T18:38:32Z",
+        "used_percent": 0.0
+      }
+    ]
+  },
+  {
+    "event": "text_done",
+    "text": "1591"
+  },
+  "turn_done"
+]

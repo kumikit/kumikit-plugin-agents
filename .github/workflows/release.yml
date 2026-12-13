@@ -71,6 +71,12 @@ jobs:
               ;;
           esac
           case " $PLUGINS " in
+            *" kumikit.provider-codex "*)
+              cargo test -p kumikit-provider-codex
+              cargo build --target wasm32-wasip2 --release -p kumikit-provider-codex
+              ;;
+          esac
+          case " $PLUGINS " in
             *" kumikit.provider-antigravity "*)
               cargo test -p kumikit-provider-antigravity
               cargo build --target wasm32-wasip2 --release -p kumikit-provider-antigravity

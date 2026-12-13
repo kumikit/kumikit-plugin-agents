@@ -1,0 +1,21 @@
+# OpenAI Codex CLI WASM adapter (`docs/spec/05-providers.md`).
+id = "kumikit.provider-codex"
+name = "Codex"
+version = "0.1.0"
+description = "OpenAI Codex CLI over its native app-server stdio protocol."
+license = "MIT"
+repository = "https://github.com/kumikit/kumikit-plugin-agents"
+kind = ["provider"]
+api = "^0.2"
+
+[runtime]
+wasm = "plugin.wasm"
+worlds = ["kumikit:provider/plugin@0.2.0", "kumikit:turn/provider@0.1.0", "kumikit:usage/reader@0.1.0"]
+
+[permissions]
+spawn = ["codex"]
+# Hands Codex the tools of your other plugins, through Kumikit's tool gateway.
+tools = true
+
+[contributes]
+providers = [{ id = "codex", name = "Codex", icon = "icon.svg" }]

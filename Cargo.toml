@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["harness", "e2e", "providers/antigravity", "providers/claude"]
-default-members = ["harness", "providers/antigravity", "providers/claude"]
+members = ["harness", "e2e", "providers/antigravity", "providers/claude", "providers/codex"]
+default-members = ["harness", "providers/antigravity", "providers/claude", "providers/codex"]
 
 [workspace.package]
 version = "0.2.0"

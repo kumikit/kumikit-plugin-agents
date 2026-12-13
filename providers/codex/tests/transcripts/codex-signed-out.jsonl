@@ -1,0 +1,5 @@
+{"from": "client", "message": {"id": 1, "method": "initialize", "params": {"capabilities": null, "clientInfo": {"name": "kumikit", "title": "Kumikit", "version": "0.2.0"}}}}
+{"from": "agent", "message": {"id": 1, "result": {"codexHome": "/home/user/.codex", "platformFamily": "unix", "platformOs": "linux", "userAgent": "kumikit/0.175.0 (Linux; x86_64) dumb (kumikit; 0.2.0)"}}}
+{"from": "client", "message": {"method": "initialized"}}
+{"from": "client", "message": {"id": 2, "method": "account/read", "params": {}}}
+{"from": "agent", "message": {"id": 2, "result": {"account": null, "requiresOpenaiAuth": true, "userId": null, "workspaceRouting": null}}}

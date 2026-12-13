@@ -6,7 +6,7 @@
 set -eu
 
 KUMIKIT_BIN=${KUMIKIT_BIN:-kumikit}
-PLUGINS="providers/antigravity/plugin.toml providers/claude/plugin.toml providers/copilot/plugin.toml providers/cursor/plugin.toml providers/opencode/plugin.toml"
+PLUGINS="providers/antigravity/plugin.toml providers/claude/plugin.toml providers/codex/plugin.toml providers/copilot/plugin.toml providers/cursor/plugin.toml providers/opencode/plugin.toml"
 
 read_field() {
   python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]])' "$1" "$2"
@@ -74,6 +74,21 @@ if want_id "$id"; then
   d="$STAGE/claude"
   mkdir -p "$d"
   cp providers/claude/plugin.toml providers/claude/README.md providers/claude/claude.schema.json providers/claude/icon.svg "$d/"
+  cp "$wasm" "$d/plugin.wasm"
+  "$KUMIKIT_BIN" plugin pack "$d" -o "$OUT/$id-$ver.kkp"
+fi
+
+id=$(read_field "providers/codex/plugin.toml" id)
+ver=$(read_field "providers/codex/plugin.toml" version)
+if want_id "$id"; then
+  wasm="target/wasm32-wasip2/release/kumikit_provider_codex.wasm"
+  if [ ! -f "$wasm" ]; then
+    echo "missing $wasm — run: cargo build --target wasm32-wasip2 --release -p kumikit-provider-codex" >&2
+    exit 1
+  fi
+  d="$STAGE/codex"
+  mkdir -p "$d"
+  cp providers/codex/plugin.toml providers/codex/README.md providers/codex/icon.svg "$d/"
   cp "$wasm" "$d/plugin.wasm"
   "$KUMIKIT_BIN" plugin pack "$d" -o "$OUT/$id-$ver.kkp"
 fi
