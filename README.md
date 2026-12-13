@@ -21,6 +21,7 @@ install and sign in.
 | Plugin | Agent | Protocol |
 |---|---|---|
 | `kumikit.provider-claude` | Claude Code | Native `stream-json` stdio (`--permission-prompt-tool stdio`, `--mcp-config`); also serves the `claude` backend |
+| `kumikit.provider-codex` | OpenAI Codex CLI | Native `codex app-server --stdio` JSON-RPC (`providers/codex/protocol/` schema) |
 
 `providers/claude/examples/deepseek` is a community example using the `claude` backend to
 run Claude Code against DeepSeek's Anthropic-compatible API.
@@ -32,11 +33,12 @@ Unit and replay tests:
 ```sh
 cargo test -p kumikit-agents-harness       # KUMIKIT_BLESS=1 rewrites tests/expected
 cargo test -p kumikit-provider-claude
+cargo test -p kumikit-provider-codex
 ```
 
 End to end, against a kumikit checkout at the pinned commit (`cargo build -p kumikit-core
--p kumikit-test-plugins`) and the built WASM adapter (`cargo build --target wasm32-wasip2
---release -p kumikit-provider-claude`):
+-p kumikit-test-plugins`) and the built WASM adapters (`cargo build --target wasm32-wasip2
+--release -p kumikit-provider-claude -p kumikit-provider-codex -p kumikit-provider-antigravity`):
 
 ```sh
 KUMIKIT_DIR=../kumikit cargo test -p kumikit-agents-e2e
