@@ -1,7 +1,7 @@
 # Antigravity CLI over kumikit.provider-acp, with a small plan-limits reader component.
 id = "kumikit.provider-antigravity"
 name = "Antigravity"
-version = "0.2.0"
+version = "0.2.1"
 description = "Google Antigravity CLI as a Kumikit provider, over its Agent Client Protocol mode."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
