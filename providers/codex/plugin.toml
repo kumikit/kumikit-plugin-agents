@@ -1,7 +1,7 @@
 # OpenAI Codex CLI WASM adapter (`docs/spec/05-providers.md`).
 id = "kumikit.provider-codex"
 name = "Codex"
-version = "0.1.0"
+version = "0.1.1"
 description = "OpenAI Codex CLI over its native app-server stdio protocol."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
