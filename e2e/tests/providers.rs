@@ -725,25 +725,26 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
                 let approval_obj = &e["data"]["approval"];
                 let approval = approval_obj["id"].clone();
                 let mut params = json!({ "approval": approval, "decision": decision });
-                if let Some(qs) = approval_obj["questions"].as_array()
-                    && !qs.is_empty()
+                if let Some(props) = approval_obj["form"]["properties"].as_object()
+                    && !props.is_empty()
                     && let Some(map) = recorded_answers
                 {
-                    let form_answers: Vec<Value> = qs
-                        .iter()
-                        .map(|q| {
-                            let id = q["id"].as_str().unwrap();
-                            let text = q["question"].as_str().unwrap();
-                            let raw = map.get(text).and_then(Value::as_str).unwrap_or_default();
-                            let values: Vec<&str> = if q["multiSelect"].as_bool().unwrap_or(false) {
-                                raw.split(", ").collect()
-                            } else {
-                                vec![raw]
-                            };
-                            json!({ "question": id, "values": values })
-                        })
-                        .collect();
-                    params["answers"] = Value::Array(form_answers);
+                    let mut values = serde_json::Map::new();
+                    for (id, schema) in props {
+                        let text = schema["description"].as_str().unwrap();
+                        let raw = map.get(text).and_then(Value::as_str).unwrap_or_default();
+                        let val = if schema["type"] == "array" {
+                            Value::Array(
+                                raw.split(", ")
+                                    .map(|s| Value::String(s.to_owned()))
+                                    .collect(),
+                            )
+                        } else {
+                            Value::String(raw.to_owned())
+                        };
+                        values.insert(id.clone(), val);
+                    }
+                    params["values"] = Value::Object(values);
                 }
                 core.call("thread.respondApproval", params);
             }
@@ -1018,7 +1019,7 @@ fn claude_usage_limits_pushed_during_turn_and_read_on_refresh() {
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"}}}}'
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"},"commands":[{"name":"compact","description":"Compact conversation"}]}}}'
       ;;
     *'"subtype":"get_usage"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-usage-1","response":{"subscription_type":"max","rate_limits":{"five_hour":{"utilization":42.0,"resets_at":"2026-11-28T18:00:00Z"},"seven_day":{"utilization":65.0,"resets_at":"2026-12-04T00:00:00Z"}}}}}'
@@ -1061,6 +1062,46 @@ done
         .unwrap();
     assert_eq!(entry["readsLimits"], true, "{entry}");
 
+    let plugins = core.call("plugin.list", json!({}));
+    let claude_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kumikit.provider-claude")
+        .unwrap();
+    let provides = claude_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "limits"))
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-claude must provide kumikit.usage@1: {claude_plugin}"
+    );
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.agent-commands@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "commands"))
+        }),
+        "provider-claude must provide kumikit.agent-commands@1: {claude_plugin}"
+    );
+
+    let limits_topic = "contract:kumikit.usage@1/limits";
+    let cmd_topic = format!("contract:kumikit.agent-commands@1/commands/{ws}");
+    core.call(
+        "events.subscribe",
+        json!({ "topic": limits_topic, "after": 0 }),
+    );
+    core.call(
+        "events.subscribe",
+        json!({ "topic": cmd_topic, "after": 0 }),
+    );
     core.call("events.subscribe", json!({ "topic": "usage", "after": 0 }));
     let topic = core.send(&ws, "kumikit.provider-claude/claude", "hi");
     let deadline = Instant::now() + DEADLINE;
@@ -1072,12 +1113,21 @@ done
         }
     }
 
-    // Pushed rate_limit_event stored a 26% 5h snapshot.
-    let limits = core.call(
-        "usage.limits",
-        json!({ "provider": "kumikit.provider-claude/claude" }),
+    // Slash commands published on `contract:kumikit.agent-commands@1/commands/<ws>`.
+    let cmd_ev = core.event(&cmd_topic, deadline);
+    assert_eq!(cmd_ev["kind"], "bus.message", "{cmd_ev}");
+    assert_eq!(cmd_ev["data"]["publisher"], "kumikit.provider-claude");
+    assert_eq!(cmd_ev["data"]["data"]["commands"][0]["name"], "compact");
+
+    // Pushed rate_limit_event published a 26% 5h snapshot on `contract:kumikit.usage@1/limits`.
+    let lim_ev = core.event(limits_topic, deadline);
+    assert_eq!(lim_ev["kind"], "bus.message", "{lim_ev}");
+    assert_eq!(lim_ev["data"]["publisher"], "kumikit.provider-claude");
+    assert_eq!(
+        lim_ev["data"]["data"]["provider"],
+        "kumikit.provider-claude/claude"
     );
-    let snap = &limits["providers"][0]["limits"];
+    let snap = &lim_ev["data"]["data"]["limits"];
     assert_eq!(snap["plan"], "Max");
     assert_eq!(snap["account"], "dev@example.com");
     assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
@@ -1091,7 +1141,7 @@ done
     assert_eq!(models.len(), 2, "{summary}");
     assert_eq!(summary["totals"]["cachedInputTokens"], 210);
 
-    // On-demand refresh runs get_usage and replaces snapshot with 42% / 65%.
+    // On-demand refresh runs `kumikit.usage@1/read-limits` (get_usage) and returns 42% / 65%.
     let refreshed = core.call(
         "usage.refresh",
         json!({ "provider": "kumikit.provider-claude/claude" }),

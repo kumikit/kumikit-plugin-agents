@@ -179,7 +179,7 @@ dependencies = [
 name = "kumikit-provider-claude"
 version = "0.2.0"
 dependencies = [
- "kumikit-provider 0.1.0",
+ "kumikit-provider 0.2.0",
  "serde",
  "serde_json",
 ]

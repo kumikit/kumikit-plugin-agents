@@ -12,11 +12,13 @@ pub mod usage;
 
 use std::cell::RefCell;
 
+use kumikit_provider::contracts::{agent_commands, usage as usage_contract};
 use kumikit_provider::{
-    Child, Decision, Error, ErrorCode, Event, Model, Plugin, Provider, ProviderRef, SessionConfig,
-    SpawnRequest, UserInput, events, models, process, questions as provider_questions,
-    session as provider_session, steering, take_line, usage as provider_usage,
+    Answer, AskRequest, CallContext, Child, Error, ErrorCode, Event, Model, ModelOption,
+    ModelUsage, OptionValue, Plugin, Provider, ProviderRef, SessionConfig, SpawnRequest, UserInput,
+    bus, events, models, process, steering, take_line,
 };
+use serde_json::{Map, Value, json};
 
 use crate::config::{Config, McpServerSpec};
 use crate::stream::{Action, Attachment, Options, Session};
@@ -59,6 +61,8 @@ fn split_attachments(raw: &str) -> (String, Vec<Attachment>) {
 struct Claude;
 
 struct State {
+    thread: String,
+    provider_id: String,
     session: Session,
     child: Child,
     buf: Vec<u8>,
@@ -98,40 +102,133 @@ fn wit_event(e: stream::Event) -> Event {
         S::Usage {
             input_tokens,
             output_tokens,
+            cached_input_tokens,
             cost,
-            ..
+            models,
         } => Event::Usage(events::Usage {
             input_tokens,
             output_tokens,
+            cached_input_tokens: cached_input_tokens.unwrap_or(0),
             cost,
+            models: models
+                .into_iter()
+                .map(|m| ModelUsage {
+                    model: m.model,
+                    input_tokens: m.input_tokens,
+                    output_tokens: m.output_tokens,
+                    cached_input_tokens: m.cached_input_tokens,
+                    cost: m.cost,
+                })
+                .collect(),
         }),
-        S::Limits(_) | S::CommandsAvailable { .. } | S::LimitReached { .. } => {
-            Event::Plugin(events::PluginEvent {
-                kind: "claude.session".into(),
-                data: "null".into(),
-            })
+        S::LimitReached { reset_at, message } => {
+            Event::LimitReached(events::LimitReached { reset_at, message })
         }
+        S::Limits(_) | S::CommandsAvailable { .. } => Event::Plugin(events::PluginEvent {
+            kind: "claude.session".into(),
+            data: "null".into(),
+        }),
     }
 }
 
-fn wit_limits(l: Limits) -> provider_usage::Limits {
-    provider_usage::Limits {
+fn contract_limits(l: Limits) -> usage_contract::Limits {
+    usage_contract::Limits {
         plan: l.plan,
         account: l.account,
         account_url: l.account_url,
         windows: l
             .windows
             .into_iter()
-            .map(|w| provider_usage::LimitWindow {
+            .map(|w| usage_contract::LimitWindow {
                 id: w.id,
                 label: w.label,
                 group: w.group,
-                used_percent: w.used_percent,
+                used_percent: f64::from(w.used_percent),
                 resets_at: w.resets_at,
                 model: w.model,
             })
             .collect(),
     }
+}
+
+/// Maps ADR 0047 [`stream::Question`] records 1-to-1 into an ADR 0052 §7 JSON Schema form.
+pub fn questions_to_form(questions: &[stream::Question]) -> Value {
+    let mut properties = Map::new();
+    let mut required = Vec::with_capacity(questions.len());
+    for q in questions {
+        required.push(Value::String(q.id.clone()));
+        let mut field = Map::new();
+        if let Some(header) = &q.header {
+            field.insert("title".into(), Value::String(header.clone()));
+        }
+        field.insert("description".into(), Value::String(q.question.clone()));
+        let one_of: Vec<Value> = q
+            .options
+            .iter()
+            .map(|o| {
+                let mut entry = Map::new();
+                entry.insert("const".into(), Value::String(o.label.clone()));
+                if let Some(desc) = &o.description {
+                    entry.insert("description".into(), Value::String(desc.clone()));
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        if q.options.is_empty() && !q.multi_select {
+            field.insert("type".into(), Value::String("string".into()));
+        } else if q.multi_select {
+            field.insert("type".into(), Value::String("array".into()));
+            field.insert("uniqueItems".into(), Value::Bool(true));
+            field.insert("items".into(), json!({ "oneOf": one_of }));
+            if q.allow_other {
+                field.insert("x-other".into(), Value::Bool(true));
+            }
+        } else {
+            field.insert("type".into(), Value::String("string".into()));
+            field.insert("oneOf".into(), Value::Array(one_of));
+            if q.allow_other {
+                field.insert("x-other".into(), Value::Bool(true));
+            }
+        }
+        properties.insert(q.id.clone(), Value::Object(field));
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": required,
+    })
+}
+
+/// Parses submitted ADR 0052 §7 form values back into [`stream::QuestionAnswer`] records.
+pub fn parse_form_answers(
+    questions: &[stream::Question],
+    raw: &str,
+) -> Vec<stream::QuestionAnswer> {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(questions.len());
+    for q in questions {
+        let Some(v) = obj.get(&q.id) else {
+            continue;
+        };
+        let values = if q.multi_select {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        } else if let Some(s) = v.as_str() {
+            vec![s.to_owned()]
+        } else {
+            Vec::new()
+        };
+        out.push(stream::QuestionAnswer {
+            question: q.id.clone(),
+            values,
+        });
+    }
+    out
 }
 
 enum Stop {
@@ -203,65 +300,63 @@ impl State {
                     self.child.write_stdin(line.as_bytes())?;
                 }
                 Action::Emit(stream::Event::CommandsAvailable { commands }) => {
-                    let list: Vec<provider_session::CommandInfo> = commands
-                        .into_iter()
-                        .map(|c| provider_session::CommandInfo {
-                            name: c.name,
-                            description: c.description,
-                            hint: c.hint,
-                        })
-                        .collect();
-                    match provider_session::emit_commands(&list) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
+                    if !self.thread.is_empty() {
+                        let msg = agent_commands::CommandsMessage {
+                            thread: self.thread.clone(),
+                            commands: commands
+                                .into_iter()
+                                .map(|c| agent_commands::CommandInfo {
+                                    name: c.name,
+                                    description: c.description,
+                                    hint: c.hint,
+                                })
+                                .collect(),
+                        };
+                        if let Ok(data) = serde_json::to_string(&msg) {
+                            match bus::publish(&bus::Message {
+                                topic: agent_commands::COMMANDS_TOPIC.into(),
+                                scope: None,
+                                kind: "commands".into(),
+                                key: Some(self.thread.clone()),
+                                data,
+                            }) {
+                                Ok(()) => {}
+                                Err(_) if cancelled => {}
+                                Err(e) if is_cancelled(&e) => {
+                                    cancelled = true;
+                                    queue.extend(self.session.cancel().into_iter().rev());
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Action::Emit(stream::Event::LimitReached { reset_at, message }) => {
-                    match provider_session::emit_limit(reset_at.as_deref(), &message) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 Action::Emit(stream::Event::Limits(limits)) => {
-                    match provider_usage::emit_limits(&wit_limits(limits)) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
+                    if !self.provider_id.is_empty()
+                        && let Ok(clean) = usage_contract::sanitize_limits(contract_limits(limits))
+                    {
+                        let snapshot = usage_contract::Snapshot {
+                            provider: self.provider_id.clone(),
+                            limits: Some(clean),
+                            observed: None,
+                        };
+                        if let Ok(data) = serde_json::to_string(&snapshot) {
+                            match bus::publish(&bus::Message {
+                                topic: usage_contract::LIMITS_TOPIC.into(),
+                                scope: None,
+                                kind: "limits".into(),
+                                key: Some(self.provider_id.clone()),
+                                data,
+                            }) {
+                                Ok(()) => {}
+                                Err(_) if cancelled => {}
+                                Err(e) if is_cancelled(&e) => {
+                                    cancelled = true;
+                                    queue.extend(self.session.cancel().into_iter().rev());
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Action::Emit(stream::Event::Usage { models, .. }) if !models.is_empty() => {
-                    let list: Vec<provider_usage::ModelUsage> = models
-                        .into_iter()
-                        .map(|m| provider_usage::ModelUsage {
-                            model: m.model,
-                            input_tokens: m.input_tokens,
-                            output_tokens: m.output_tokens,
-                            cached_input_tokens: m.cached_input_tokens,
-                            cost: m.cost,
-                        })
-                        .collect();
-                    match provider_usage::emit_turn_usage(&list) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 Action::Emit(e) => match events::emit(&wit_event(e)) {
@@ -282,10 +377,15 @@ impl State {
                     let decision = if cancelled {
                         stream::Decision::Cancelled
                     } else {
-                        match events::request_approval(&kind, &summary, Some(&detail.to_string())) {
-                            Ok(Decision::Allow) => stream::Decision::Allow,
-                            Ok(Decision::AllowAlways) => stream::Decision::AllowAlways,
-                            Ok(Decision::Deny) => stream::Decision::Deny,
+                        match events::ask(&AskRequest {
+                            kind,
+                            summary,
+                            detail: Some(detail.to_string()),
+                            form: None,
+                        }) {
+                            Ok(Answer::Allow(_)) => stream::Decision::Allow,
+                            Ok(Answer::AllowAlways) => stream::Decision::AllowAlways,
+                            Ok(Answer::Deny) => stream::Decision::Deny,
                             Err(e) if is_cancelled(&e) => {
                                 cancelled = true;
                                 queue.extend(self.session.cancel().into_iter().rev());
@@ -311,44 +411,20 @@ impl State {
                     let response = if cancelled {
                         stream::QuestionResponse::Cancelled
                     } else {
-                        let wit_qs: Vec<provider_questions::Question> = questions
-                            .into_iter()
-                            .map(|q| provider_questions::Question {
-                                id: q.id,
-                                header: q.header,
-                                question: q.question,
-                                options: q
-                                    .options
-                                    .into_iter()
-                                    .map(|o| provider_questions::QuestionOption {
-                                        label: o.label,
-                                        description: o.description,
-                                    })
-                                    .collect(),
-                                multi_select: q.multi_select,
-                                allow_other: q.allow_other,
-                            })
-                            .collect();
-                        match provider_questions::ask(
-                            &kind,
-                            &summary,
-                            Some(&detail.to_string()),
-                            &wit_qs,
-                        ) {
-                            Ok(provider_questions::Response::Answered(answers)) => {
-                                stream::QuestionResponse::Answered(
-                                    answers
-                                        .into_iter()
-                                        .map(|a| stream::QuestionAnswer {
-                                            question: a.question,
-                                            values: a.values,
-                                        })
-                                        .collect(),
-                                )
+                        let form = questions_to_form(&questions);
+                        match events::ask(&AskRequest {
+                            kind,
+                            summary,
+                            detail: Some(detail.to_string()),
+                            form: Some(form.to_string()),
+                        }) {
+                            Ok(Answer::Allow(Some(raw))) => stream::QuestionResponse::Answered(
+                                parse_form_answers(&questions, &raw),
+                            ),
+                            Ok(Answer::Allow(None) | Answer::AllowAlways) => {
+                                stream::QuestionResponse::Answered(Vec::new())
                             }
-                            Ok(provider_questions::Response::Declined) => {
-                                stream::QuestionResponse::Declined
-                            }
+                            Ok(Answer::Deny) => stream::QuestionResponse::Declined,
                             Err(e) if is_cancelled(&e) => {
                                 cancelled = true;
                                 queue.extend(self.session.cancel().into_iter().rev());
@@ -388,11 +464,27 @@ impl Plugin for Claude {
             }
         });
     }
+
+    fn handle(method: String, _params: String, ctx: CallContext) -> Result<String, Error> {
+        let read_limits_method = format!(
+            "{}/{}",
+            usage_contract::CONTRACT,
+            usage_contract::METHOD_READ_LIMITS
+        );
+        if method != read_limits_method {
+            return Err(err(ErrorCode::NotFound, format!("no method {method}")));
+        }
+        let provider = ctx
+            .provider
+            .ok_or_else(|| err(ErrorCode::InvalidArgument, "read-limits requires provider"))?;
+        let limits = read_limits(&provider)?;
+        serde_json::to_string(&limits).map_err(|e| err(ErrorCode::Internal, e.to_string()))
+    }
 }
 
 const DEFAULT_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-fn effort_option_value(level: &str) -> models::OptionValue {
+fn effort_option_value(level: &str) -> OptionValue {
     let (label, description) = match level {
         "low" => ("Low".to_owned(), Some("Fastest responses, light reasoning")),
         "medium" => ("Medium".to_owned(), Some("Balanced reasoning and speed")),
@@ -414,7 +506,7 @@ fn effort_option_value(level: &str) -> models::OptionValue {
             (cap, None)
         }
     };
-    models::OptionValue {
+    OptionValue {
         value: level.to_owned(),
         label,
         description: description.map(str::to_owned),
@@ -426,10 +518,10 @@ pub fn claude_model_options(
     supports_effort: Option<bool>,
     supported_levels: &[String],
     supports_fast_mode: Option<bool>,
-) -> Vec<models::ModelOption> {
+) -> Vec<ModelOption> {
     let mut out = Vec::new();
     if supports_effort != Some(false) {
-        let values: Vec<models::OptionValue> = if supported_levels.is_empty() {
+        let values: Vec<OptionValue> = if supported_levels.is_empty() {
             DEFAULT_EFFORT_LEVELS
                 .iter()
                 .map(|l| effort_option_value(l))
@@ -440,7 +532,7 @@ pub fn claude_model_options(
                 .map(|l| effort_option_value(l))
                 .collect()
         };
-        out.push(models::ModelOption {
+        out.push(ModelOption {
             id: "effort".into(),
             label: "Effort".into(),
             kind: Some("effort".into()),
@@ -449,17 +541,17 @@ pub fn claude_model_options(
         });
     }
     if supports_fast_mode != Some(false) {
-        out.push(models::ModelOption {
+        out.push(ModelOption {
             id: "speed".into(),
             label: "Speed".into(),
             kind: Some("speed".into()),
             values: vec![
-                models::OptionValue {
+                OptionValue {
                     value: "standard".into(),
                     label: "Standard".into(),
                     description: Some("Normal output speed".into()),
                 },
-                models::OptionValue {
+                OptionValue {
                     value: "fast".into(),
                     label: "Fast".into(),
                     description: Some("Faster output (fast mode)".into()),
@@ -474,7 +566,7 @@ pub fn claude_model_options(
 /// Probes Claude Code's `initialize` control response to discover the exact versioned
 /// models available to the local CLI. Returns `None` if `claude` cannot be started or
 /// reports no models, so `list_models` falls back cleanly to static aliases.
-fn probe_models(config: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)>> {
+fn probe_models(config: &Config) -> Option<Vec<Model>> {
     let mut env: Vec<(String, String)> = config
         .env
         .iter()
@@ -498,6 +590,8 @@ fn probe_models(config: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)
     })
     .ok()?;
     let mut state = State {
+        thread: String::new(),
+        provider_id: String::new(),
         session: Session::new(Options::default()),
         child,
         buf: Vec::new(),
@@ -525,18 +619,15 @@ fn probe_models(config: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)
     Some(
         discovered
             .iter()
-            .map(|m| {
-                let model = Model {
-                    id: m.id.clone(),
-                    label: m.label.clone(),
-                    capabilities: caps.clone(),
-                };
-                let opts = claude_model_options(
+            .map(|m| Model {
+                id: m.id.clone(),
+                label: m.label.clone(),
+                capabilities: caps.clone(),
+                options: claude_model_options(
                     m.supports_effort,
                     &m.supported_effort_levels,
                     m.supports_fast_mode,
-                );
-                (model, opts)
+                ),
             })
             .collect(),
     )
@@ -553,34 +644,29 @@ impl Provider for Claude {
                     id: m.id,
                     label: m.label,
                     capabilities: m.capabilities,
+                    options: Vec::new(),
                 })
                 .collect());
         }
         if let Some(probed) = probe_models(&cfg) {
-            let mut out = Vec::with_capacity(probed.len());
-            for (model, opts) in probed {
-                if !opts.is_empty() {
-                    models::set_options(&model.id, &opts)?;
-                }
-                out.push(model);
-            }
-            return Ok(out);
+            return Ok(probed);
         }
         let fallback_opts = claude_model_options(None, &[], None);
-        let mut out = Vec::new();
-        for m in cfg.models() {
-            models::set_options(&m.id, &fallback_opts)?;
-            out.push(Model {
+        Ok(cfg
+            .models()
+            .into_iter()
+            .map(|m| Model {
                 id: m.id,
                 label: m.label,
                 capabilities: m.capabilities,
-            });
-        }
-        Ok(out)
+                options: fallback_opts.clone(),
+            })
+            .collect())
     }
 
     fn start_session(provider: ProviderRef, cfg: SessionConfig) -> Result<String, Error> {
         let config = config(&provider)?;
+        let provider_id = format!("{}/{}", provider.plugin, provider.id);
         let mcp = cfg.mcp_server.map(|m| McpServerSpec {
             name: m.name,
             command: m.command,
@@ -609,6 +695,8 @@ impl Provider for Claude {
             secret_env: config.secret_env.clone().into_iter().collect(),
         })?;
         let mut state = State {
+            thread: cfg.thread,
+            provider_id,
             session: Session::new(Options {
                 resume: cfg.resume,
                 root: Some(cfg.workspace_root),
@@ -691,6 +779,8 @@ fn read_limits_via_control_request(cfg: &Config) -> Option<Limits> {
     })
     .ok()?;
     let mut state = State {
+        thread: String::new(),
+        provider_id: String::new(),
         session: Session::new(Options::default()),
         child,
         buf: Vec::new(),
@@ -790,25 +880,23 @@ fn read_limits_via_cli_fallback(cfg: &Config) -> Result<Option<Limits>, Error> {
     }
 }
 
-impl provider_usage::LimitsReader for Claude {
-    fn read_limits(provider: ProviderRef) -> Result<Option<provider_usage::Limits>, Error> {
-        let cfg = config(&provider)?;
-        if has_non_subscription_override(&cfg) {
-            return Ok(None);
-        }
-        if let Some(limits) = read_limits_via_control_request(&cfg) {
-            return Ok(Some(wit_limits(limits)));
-        }
-        read_limits_via_cli_fallback(&cfg).map(|opt| opt.map(wit_limits))
+fn read_limits(provider: &ProviderRef) -> Result<Option<usage_contract::Limits>, Error> {
+    let cfg = config(provider)?;
+    if has_non_subscription_override(&cfg) {
+        return Ok(None);
     }
+    if let Some(limits) = read_limits_via_control_request(&cfg) {
+        return Ok(Some(contract_limits(limits)));
+    }
+    read_limits_via_cli_fallback(&cfg).map(|opt| opt.map(contract_limits))
 }
 
 kumikit_provider::export_provider!(Claude);
-kumikit_provider::export_limits_reader!(Claude);
 
 #[cfg(test)]
 mod tests {
-    use super::claude_model_options;
+    use super::{claude_model_options, parse_form_answers, questions_to_form};
+    use crate::stream::{Question, QuestionAnswer, QuestionOption};
 
     #[test]
     fn claude_options_default_to_effort_and_speed_and_respect_flags() {
@@ -830,5 +918,94 @@ mod tests {
 
         let none = claude_model_options(Some(false), &[], Some(false));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn questions_map_to_adr_0052_form_and_round_trip_answers() {
+        let qs = vec![
+            Question {
+                id: "auth".into(),
+                header: Some("Auth".into()),
+                question: "Which auth?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "OAuth".into(),
+                        description: Some("Token based".into()),
+                    },
+                    QuestionOption {
+                        label: "API key".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+            },
+            Question {
+                id: "scopes".into(),
+                header: None,
+                question: "Which scopes?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "read".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "write".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+                allow_other: false,
+            },
+            Question {
+                id: "note".into(),
+                header: Some("Note".into()),
+                question: "Anything else?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+            },
+        ];
+        let form = questions_to_form(&qs);
+        assert_eq!(form["type"], "object");
+        assert_eq!(
+            form["required"],
+            serde_json::json!(["auth", "scopes", "note"])
+        );
+        assert_eq!(form["properties"]["auth"]["title"], "Auth");
+        assert_eq!(form["properties"]["auth"]["description"], "Which auth?");
+        assert_eq!(form["properties"]["auth"]["oneOf"][0]["const"], "OAuth");
+        assert_eq!(
+            form["properties"]["auth"]["oneOf"][0]["description"],
+            "Token based"
+        );
+        assert_eq!(form["properties"]["auth"]["x-other"], true);
+        assert_eq!(form["properties"]["scopes"]["type"], "array");
+        assert_eq!(form["properties"]["scopes"]["uniqueItems"], true);
+        assert!(form["properties"]["scopes"].get("x-other").is_none());
+        assert_eq!(form["properties"]["note"]["type"], "string");
+        assert!(form["properties"]["note"].get("oneOf").is_none());
+
+        let parsed = parse_form_answers(
+            &qs,
+            r#"{"auth":"OAuth","scopes":["read","write"],"note":"hello"}"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                QuestionAnswer {
+                    question: "auth".into(),
+                    values: vec!["OAuth".into()],
+                },
+                QuestionAnswer {
+                    question: "scopes".into(),
+                    values: vec!["read".into(), "write".into()],
+                },
+                QuestionAnswer {
+                    question: "note".into(),
+                    values: vec!["hello".into()],
+                },
+            ]
+        );
     }
 }
