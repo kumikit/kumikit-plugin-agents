@@ -6,11 +6,10 @@ description = "OpenAI Codex CLI over its native app-server stdio protocol."
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
 kind = ["provider"]
-api = "^0.2"
+api = "^0.6"
 
 [runtime]
 wasm = "plugin.wasm"
-worlds = ["kumikit:provider/plugin@0.2.0", "kumikit:turn/provider@0.1.0", "kumikit:usage/reader@0.1.0"]
 
 [permissions]
 spawn = ["codex"]
@@ -19,3 +18,7 @@ tools = true
 
 [contributes]
 providers = [{ id = "codex", name = "Codex", icon = "icon.svg" }]
+contracts = [
+  { id = "kumikit.usage@1", topics = ["limits"], methods = ["read-limits"] },
+  { id = "kumikit.agent-commands@1", topics = ["commands"], methods = [] },
+]

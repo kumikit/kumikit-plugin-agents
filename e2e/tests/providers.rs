@@ -45,6 +45,8 @@ struct Bins {
     fake_agent: PathBuf,
     acp_dir: PathBuf,
     acp_wasm: PathBuf,
+    usage_dir: PathBuf,
+    usage_wasm: PathBuf,
 }
 
 impl Bins {
@@ -59,6 +61,8 @@ impl Bins {
                 .join(exe("fake-acp-agent")),
             acp_dir: k.join("plugins/provider-acp"),
             acp_wasm: k.join("target/kumikit-test/wasm32-wasip2/release/kumikit_provider_acp.wasm"),
+            usage_dir: k.join("plugins/usage"),
+            usage_wasm: k.join("target/kumikit-test/wasm32-wasip2/release/kumikit_usage.wasm"),
         };
         for f in [&b.kumikit, &b.fake_agent, &b.acp_wasm] {
             assert!(
@@ -180,7 +184,7 @@ impl Core {
         };
         c.call(
             "core.hello",
-            json!({ "protocol": "0.20", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
+            json!({ "protocol": "0.25", "client": { "name": "kumikit-agents-e2e", "version": "0" } }),
         );
         c
     }
@@ -262,6 +266,22 @@ impl Core {
                 ("plugin.wasm", &bins.acp_wasm),
             ],
         );
+    }
+
+    fn install_usage_if_available(&mut self, bins: &Bins) -> bool {
+        let manifest = bins.usage_dir.join("plugin.toml");
+        if !manifest.is_file() || !bins.usage_wasm.is_file() {
+            return false;
+        }
+        self.install_files(
+            bins,
+            "usage",
+            &[
+                ("plugin.toml", &manifest),
+                ("plugin.wasm", &bins.usage_wasm),
+            ],
+        );
+        true
     }
 
     /// A provider as published: its manifest, README, icon and optional reader WASM.
@@ -405,7 +425,7 @@ fn replay_manifest(p: &Provider, id: &str) -> String {
         ));
     }
     format!(
-        "id = \"{id}\"\nname = \"Replay\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+        "id = \"{id}\"\nname = \"Replay\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
          [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n[contributes]\nproviders = [\n{}\n]\n",
         entries.join("\n")
     )
@@ -698,7 +718,7 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
     std::fs::write(
         &replay_manifest,
         format!(
-            "id = \"test.replay-claude\"\nname = \"Replay Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.replay-claude\"\nname = \"Replay Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n[contributes]\nproviders = [\n{}\n]\n",
             entries.join("\n")
         ),
@@ -725,25 +745,26 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
                 let approval_obj = &e["data"]["approval"];
                 let approval = approval_obj["id"].clone();
                 let mut params = json!({ "approval": approval, "decision": decision });
-                if let Some(qs) = approval_obj["questions"].as_array()
-                    && !qs.is_empty()
+                if let Some(props) = approval_obj["form"]["properties"].as_object()
+                    && !props.is_empty()
                     && let Some(map) = recorded_answers
                 {
-                    let form_answers: Vec<Value> = qs
-                        .iter()
-                        .map(|q| {
-                            let id = q["id"].as_str().unwrap();
-                            let text = q["question"].as_str().unwrap();
-                            let raw = map.get(text).and_then(Value::as_str).unwrap_or_default();
-                            let values: Vec<&str> = if q["multiSelect"].as_bool().unwrap_or(false) {
-                                raw.split(", ").collect()
-                            } else {
-                                vec![raw]
-                            };
-                            json!({ "question": id, "values": values })
-                        })
-                        .collect();
-                    params["answers"] = Value::Array(form_answers);
+                    let mut values = serde_json::Map::new();
+                    for (id, schema) in props {
+                        let text = schema["description"].as_str().unwrap();
+                        let raw = map.get(text).and_then(Value::as_str).unwrap_or_default();
+                        let val = if schema["type"] == "array" {
+                            Value::Array(
+                                raw.split(", ")
+                                    .map(|s| Value::String(s.to_owned()))
+                                    .collect(),
+                            )
+                        } else {
+                            Value::String(raw.to_owned())
+                        };
+                        values.insert(id.clone(), val);
+                    }
+                    params["values"] = Value::Object(values);
                 }
                 core.call("thread.respondApproval", params);
             }
@@ -782,7 +803,7 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
     std::fs::write(
         &steer_manifest,
         format!(
-            "id = \"test.steer-claude\"\nname = \"Steer Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.steer-claude\"\nname = \"Steer Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\n[contributes]\nproviders = [\n\
                {{ id = \"steer\", name = \"Steer\", claude = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{steer_file}\"] }} }},\n\
              ]\n"
@@ -965,6 +986,25 @@ EOF
         .find(|x| x["id"] == "kumikit.provider-antigravity/antigravity")
         .unwrap();
     assert_eq!(entry["readsLimits"], true, "expected readsLimits: {entry}");
+    assert_eq!(entry["backend"], "kumikit.provider-acp", "{entry}");
+
+    let plugins = core.call("plugin.list", json!({}));
+    let agy_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "kumikit.provider-antigravity")
+        .unwrap();
+    let provides = agy_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-antigravity must provide kumikit.usage@1/read-limits: {agy_plugin}"
+    );
 
     let refreshed = core.call(
         "usage.refresh",
@@ -978,6 +1018,35 @@ EOF
     assert_eq!(windows[1]["group"], "Claude and GPT models");
     assert_eq!(windows[1]["label"], "Weekly");
     assert!((windows[1]["usedPercent"].as_f64().unwrap() - 85.0).abs() < 0.1);
+
+    // Also exercise `plugins.call` with the qualified provider id through `kumikit.usage`
+    // when the bundled `usage` plugin is present in KUMIKIT_DIR.
+    if core.install_usage_if_available(&bins) {
+        let limits_topic = "contract:kumikit.usage@1/limits";
+        core.call(
+            "events.subscribe",
+            json!({ "topic": limits_topic, "after": 0 }),
+        );
+        let via_contract = core.call(
+            "kumikit.usage/kumikit.usage@1/refresh",
+            json!({ "provider": "kumikit.provider-antigravity/antigravity" }),
+        );
+        assert_eq!(
+            via_contract["provider"],
+            "kumikit.provider-antigravity/antigravity"
+        );
+        let cwin = via_contract["limits"]["windows"].as_array().unwrap();
+        assert_eq!(cwin.len(), 2, "{via_contract}");
+        assert!((cwin[0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
+        assert!((cwin[1]["usedPercent"].as_f64().unwrap() - 85.0).abs() < 0.1);
+        let bus_ev = core.event(limits_topic, Instant::now() + DEADLINE);
+        assert_eq!(bus_ev["kind"], "bus.message", "{bus_ev}");
+        assert_eq!(bus_ev["data"]["publisher"], "kumikit.usage");
+        assert_eq!(
+            bus_ev["data"]["data"]["provider"],
+            "kumikit.provider-antigravity/antigravity"
+        );
+    }
 
     // 2. Old CLI (1.1.10) stops at the version gate and never runs /usage.
     let old_dir = TempDir::new().unwrap();
@@ -1018,7 +1087,7 @@ fn claude_usage_limits_pushed_during_turn_and_read_on_refresh() {
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"}}}}'
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"account":{"subscriptionType":"max","email":"dev@example.com"},"commands":[{"name":"compact","description":"Compact conversation"}]}}}'
       ;;
     *'"subtype":"get_usage"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"req-usage-1","response":{"subscription_type":"max","rate_limits":{"five_hour":{"utilization":42.0,"resets_at":"2026-11-28T18:00:00Z"},"seven_day":{"utilization":65.0,"resets_at":"2026-12-04T00:00:00Z"}}}}}'
@@ -1061,6 +1130,46 @@ done
         .unwrap();
     assert_eq!(entry["readsLimits"], true, "{entry}");
 
+    let plugins = core.call("plugin.list", json!({}));
+    let claude_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kumikit.provider-claude")
+        .unwrap();
+    let provides = claude_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "limits"))
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-claude must provide kumikit.usage@1: {claude_plugin}"
+    );
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.agent-commands@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "commands"))
+        }),
+        "provider-claude must provide kumikit.agent-commands@1: {claude_plugin}"
+    );
+
+    let limits_topic = "contract:kumikit.usage@1/limits";
+    let cmd_topic = format!("contract:kumikit.agent-commands@1/commands/{ws}");
+    core.call(
+        "events.subscribe",
+        json!({ "topic": limits_topic, "after": 0 }),
+    );
+    core.call(
+        "events.subscribe",
+        json!({ "topic": cmd_topic, "after": 0 }),
+    );
     core.call("events.subscribe", json!({ "topic": "usage", "after": 0 }));
     let topic = core.send(&ws, "kumikit.provider-claude/claude", "hi");
     let deadline = Instant::now() + DEADLINE;
@@ -1072,12 +1181,21 @@ done
         }
     }
 
-    // Pushed rate_limit_event stored a 26% 5h snapshot.
-    let limits = core.call(
-        "usage.limits",
-        json!({ "provider": "kumikit.provider-claude/claude" }),
+    // Slash commands published on `contract:kumikit.agent-commands@1/commands/<ws>`.
+    let cmd_ev = core.event(&cmd_topic, deadline);
+    assert_eq!(cmd_ev["kind"], "bus.message", "{cmd_ev}");
+    assert_eq!(cmd_ev["data"]["publisher"], "kumikit.provider-claude");
+    assert_eq!(cmd_ev["data"]["data"]["commands"][0]["name"], "compact");
+
+    // Pushed rate_limit_event published a 26% 5h snapshot on `contract:kumikit.usage@1/limits`.
+    let lim_ev = core.event(limits_topic, deadline);
+    assert_eq!(lim_ev["kind"], "bus.message", "{lim_ev}");
+    assert_eq!(lim_ev["data"]["publisher"], "kumikit.provider-claude");
+    assert_eq!(
+        lim_ev["data"]["data"]["provider"],
+        "kumikit.provider-claude/claude"
     );
-    let snap = &limits["providers"][0]["limits"];
+    let snap = &lim_ev["data"]["data"]["limits"];
     assert_eq!(snap["plan"], "Max");
     assert_eq!(snap["account"], "dev@example.com");
     assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
@@ -1091,7 +1209,7 @@ done
     assert_eq!(models.len(), 2, "{summary}");
     assert_eq!(summary["totals"]["cachedInputTokens"], 210);
 
-    // On-demand refresh runs get_usage and replaces snapshot with 42% / 65%.
+    // On-demand refresh runs `kumikit.usage@1/read-limits` (get_usage) and returns 42% / 65%.
     let refreshed = core.call(
         "usage.refresh",
         json!({ "provider": "kumikit.provider-claude/claude" }),
@@ -1211,6 +1329,36 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     );
     assert_eq!(entry["readsLimits"], true, "{entry}");
 
+    let plugins = core.call("plugin.list", json!({}));
+    let codex_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kumikit.provider-codex")
+        .unwrap();
+    let provides = codex_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "limits"))
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-codex must provide kumikit.usage@1: {codex_plugin}"
+    );
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.agent-commands@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "commands"))
+        }),
+        "provider-codex must provide kumikit.agent-commands@1: {codex_plugin}"
+    );
+
     // 2. Discover models with effort option and default preselected, plus steer capability.
     let models = core.call(
         "provider.models",
@@ -1257,6 +1405,16 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert_eq!(created["thread"]["options"]["effort"], "high");
     let thread = created["thread"]["id"].as_str().unwrap().to_owned();
     let topic = format!("thread:{thread}");
+    let limits_topic = "contract:kumikit.usage@1/limits";
+    let cmd_topic = format!("contract:kumikit.agent-commands@1/commands/{ws}");
+    core.call(
+        "events.subscribe",
+        json!({ "topic": limits_topic, "after": 0 }),
+    );
+    core.call(
+        "events.subscribe",
+        json!({ "topic": cmd_topic, "after": 0 }),
+    );
     core.call("events.subscribe", json!({ "topic": topic, "after": 0 }));
     core.call(
         "thread.send",
@@ -1291,10 +1449,6 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert!(saw_file_change, "expected file.changed event: {kinds:?}");
     assert_eq!(final_text, "Ran echo hello.");
     assert!(
-        kinds.contains(&"commands.available".to_owned()),
-        "{kinds:?}"
-    );
-    assert!(
         kinds.contains(&"approval.requested".to_owned()),
         "{kinds:?}"
     );
@@ -1304,12 +1458,27 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert!(kinds.contains(&"tool.finished".to_owned()), "{kinds:?}");
     assert!(kinds.contains(&"usage".to_owned()), "{kinds:?}");
 
-    // Pushed account/rateLimits/updated replaced the snapshot with 22% / 48%.
-    let limits = core.call(
-        "usage.limits",
-        json!({ "provider": "kumikit.provider-codex/codex" }),
+    // Slash commands published on `contract:kumikit.agent-commands@1/commands/<ws>`.
+    let cmd_ev = core.event(&cmd_topic, deadline);
+    assert_eq!(cmd_ev["kind"], "bus.message", "{cmd_ev}");
+    assert_eq!(cmd_ev["data"]["publisher"], "kumikit.provider-codex");
+    assert_eq!(cmd_ev["data"]["data"]["thread"], thread);
+    assert!(
+        cmd_ev["data"]["data"]["commands"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "expected slash commands: {cmd_ev}"
     );
-    let snap = &limits["providers"][0]["limits"];
+
+    // Pushed account/rateLimits/updated published 22% / 48% on `contract:kumikit.usage@1/limits`.
+    let lim_ev = core.event(limits_topic, deadline);
+    assert_eq!(lim_ev["kind"], "bus.message", "{lim_ev}");
+    assert_eq!(lim_ev["data"]["publisher"], "kumikit.provider-codex");
+    assert_eq!(
+        lim_ev["data"]["data"]["provider"],
+        "kumikit.provider-codex/codex"
+    );
+    let snap = &lim_ev["data"]["data"]["limits"];
     assert_eq!(snap["plan"], "Plus");
     assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 22.0).abs() < 0.1);
 

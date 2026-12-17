@@ -10,12 +10,13 @@ pub mod usage;
 
 use std::cell::RefCell;
 
+use kumikit_provider::contracts::{agent_commands, usage as usage_contract};
 use kumikit_provider::{
-    Child, Decision, Error, ErrorCode, Event, Model, Plugin, Provider, ProviderRef, SessionConfig,
-    SpawnRequest, UserInput, events, models, process, questions as provider_questions,
-    session as provider_session, steering, take_line, usage as provider_usage,
+    Answer, AskRequest, CallContext, Child, Error, ErrorCode, Event, Model, ModelOption,
+    ModelUsage, OptionValue, Plugin, Provider, ProviderRef, SessionConfig, SpawnRequest, UserInput,
+    bus, events, models, process, steering, take_line,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::{Config, McpServerSpec, PermissionMode};
 use crate::stream::{
@@ -60,6 +61,8 @@ fn split_attachments(raw: &str) -> (String, Vec<Attachment>) {
 struct Codex;
 
 struct State {
+    thread: String,
+    provider_id: String,
     session: Session,
     child: Child,
     buf: Vec<u8>,
@@ -99,44 +102,137 @@ fn wit_event(e: stream::Event) -> Event {
         S::Usage {
             input_tokens,
             output_tokens,
+            cached_input_tokens,
             cost,
-            ..
+            models,
         } => Event::Usage(events::Usage {
             input_tokens,
             output_tokens,
+            cached_input_tokens: cached_input_tokens.unwrap_or(0),
             cost,
+            models: models
+                .into_iter()
+                .map(|m| ModelUsage {
+                    model: m.model,
+                    input_tokens: m.input_tokens,
+                    output_tokens: m.output_tokens,
+                    cached_input_tokens: m.cached_input_tokens,
+                    cost: m.cost,
+                })
+                .collect(),
         }),
+        S::LimitReached { reset_at, message } => {
+            Event::LimitReached(events::LimitReached { reset_at, message })
+        }
         S::Plugin { kind, data } => Event::Plugin(events::PluginEvent {
             kind,
             data: json(&data),
         }),
-        S::Limits(_) | S::CommandsAvailable { .. } | S::LimitReached { .. } => {
-            Event::Plugin(events::PluginEvent {
-                kind: "codex.session".into(),
-                data: "null".into(),
-            })
-        }
+        S::Limits(_) | S::CommandsAvailable { .. } => Event::Plugin(events::PluginEvent {
+            kind: "codex.session".into(),
+            data: "null".into(),
+        }),
     }
 }
 
-fn wit_limits(l: Limits) -> provider_usage::Limits {
-    provider_usage::Limits {
+fn contract_limits(l: Limits) -> usage_contract::Limits {
+    usage_contract::Limits {
         plan: l.plan,
         account: l.account,
         account_url: l.account_url,
         windows: l
             .windows
             .into_iter()
-            .map(|w| provider_usage::LimitWindow {
+            .map(|w| usage_contract::LimitWindow {
                 id: w.id,
                 label: w.label,
                 group: w.group,
-                used_percent: w.used_percent,
+                used_percent: f64::from(w.used_percent),
                 resets_at: w.resets_at,
                 model: w.model,
             })
             .collect(),
     }
+}
+
+/// Maps ADR 0047 [`stream::Question`] records 1-to-1 into an ADR 0052 §7 JSON Schema form.
+pub fn questions_to_form(questions: &[stream::Question]) -> Value {
+    let mut properties = Map::new();
+    let mut required = Vec::with_capacity(questions.len());
+    for q in questions {
+        required.push(Value::String(q.id.clone()));
+        let mut field = Map::new();
+        if let Some(header) = &q.header {
+            field.insert("title".into(), Value::String(header.clone()));
+        }
+        field.insert("description".into(), Value::String(q.question.clone()));
+        let one_of: Vec<Value> = q
+            .options
+            .iter()
+            .map(|o| {
+                let mut entry = Map::new();
+                entry.insert("const".into(), Value::String(o.label.clone()));
+                if let Some(desc) = &o.description {
+                    entry.insert("description".into(), Value::String(desc.clone()));
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        if q.options.is_empty() && !q.multi_select {
+            field.insert("type".into(), Value::String("string".into()));
+        } else if q.multi_select {
+            field.insert("type".into(), Value::String("array".into()));
+            field.insert("uniqueItems".into(), Value::Bool(true));
+            field.insert("items".into(), json!({ "oneOf": one_of }));
+            if q.allow_other {
+                field.insert("x-other".into(), Value::Bool(true));
+            }
+        } else {
+            field.insert("type".into(), Value::String("string".into()));
+            field.insert("oneOf".into(), Value::Array(one_of));
+            if q.allow_other {
+                field.insert("x-other".into(), Value::Bool(true));
+            }
+        }
+        properties.insert(q.id.clone(), Value::Object(field));
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": required,
+    })
+}
+
+/// Parses submitted ADR 0052 §7 form values back into [`stream::QuestionAnswer`] records.
+pub fn parse_form_answers(
+    questions: &[stream::Question],
+    raw: &str,
+) -> Vec<stream::QuestionAnswer> {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(questions.len());
+    for q in questions {
+        let Some(v) = obj.get(&q.id) else {
+            continue;
+        };
+        let values = if q.multi_select {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        } else if let Some(s) = v.as_str() {
+            vec![s.to_owned()]
+        } else {
+            Vec::new()
+        };
+        out.push(stream::QuestionAnswer {
+            question: q.id.clone(),
+            values,
+        });
+    }
+    out
 }
 
 enum Stop {
@@ -208,65 +304,63 @@ impl State {
                     self.child.write_stdin(line.as_bytes())?;
                 }
                 Action::Emit(stream::Event::CommandsAvailable { commands }) => {
-                    let list: Vec<provider_session::CommandInfo> = commands
-                        .into_iter()
-                        .map(|c| provider_session::CommandInfo {
-                            name: c.name,
-                            description: c.description,
-                            hint: c.hint,
-                        })
-                        .collect();
-                    match provider_session::emit_commands(&list) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
+                    if !self.thread.is_empty() {
+                        let msg = agent_commands::CommandsMessage {
+                            thread: self.thread.clone(),
+                            commands: commands
+                                .into_iter()
+                                .map(|c| agent_commands::CommandInfo {
+                                    name: c.name,
+                                    description: c.description,
+                                    hint: c.hint,
+                                })
+                                .collect(),
+                        };
+                        if let Ok(data) = serde_json::to_string(&msg) {
+                            match bus::publish(&bus::Message {
+                                topic: agent_commands::COMMANDS_TOPIC.into(),
+                                scope: None,
+                                kind: "commands".into(),
+                                key: Some(self.thread.clone()),
+                                data,
+                            }) {
+                                Ok(()) => {}
+                                Err(_) if cancelled => {}
+                                Err(e) if is_cancelled(&e) => {
+                                    cancelled = true;
+                                    queue.extend(self.session.cancel().into_iter().rev());
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Action::Emit(stream::Event::LimitReached { reset_at, message }) => {
-                    match provider_session::emit_limit(reset_at.as_deref(), &message) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 Action::Emit(stream::Event::Limits(limits)) => {
-                    match provider_usage::emit_limits(&wit_limits(limits)) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
+                    if !self.provider_id.is_empty()
+                        && let Ok(clean) = usage_contract::sanitize_limits(contract_limits(limits))
+                    {
+                        let snapshot = usage_contract::Snapshot {
+                            provider: self.provider_id.clone(),
+                            limits: Some(clean),
+                            observed: None,
+                        };
+                        if let Ok(data) = serde_json::to_string(&snapshot) {
+                            match bus::publish(&bus::Message {
+                                topic: usage_contract::LIMITS_TOPIC.into(),
+                                scope: None,
+                                kind: "limits".into(),
+                                key: Some(self.provider_id.clone()),
+                                data,
+                            }) {
+                                Ok(()) => {}
+                                Err(_) if cancelled => {}
+                                Err(e) if is_cancelled(&e) => {
+                                    cancelled = true;
+                                    queue.extend(self.session.cancel().into_iter().rev());
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
-                        Err(e) => return Err(e),
-                    }
-                }
-                Action::Emit(stream::Event::Usage { models, .. }) if !models.is_empty() => {
-                    let list: Vec<provider_usage::ModelUsage> = models
-                        .into_iter()
-                        .map(|m| provider_usage::ModelUsage {
-                            model: m.model,
-                            input_tokens: m.input_tokens,
-                            output_tokens: m.output_tokens,
-                            cached_input_tokens: m.cached_input_tokens,
-                            cost: m.cost,
-                        })
-                        .collect();
-                    match provider_usage::emit_turn_usage(&list) {
-                        Ok(()) => {}
-                        Err(_) if cancelled => {}
-                        Err(e) if is_cancelled(&e) => {
-                            cancelled = true;
-                            queue.extend(self.session.cancel().into_iter().rev());
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 Action::Emit(e) => match events::emit(&wit_event(e)) {
@@ -287,10 +381,15 @@ impl State {
                     let decision = if cancelled {
                         stream::Decision::Cancelled
                     } else {
-                        match events::request_approval(&kind, &summary, Some(&detail.to_string())) {
-                            Ok(Decision::Allow) => stream::Decision::Allow,
-                            Ok(Decision::AllowAlways) => stream::Decision::AllowAlways,
-                            Ok(Decision::Deny) => stream::Decision::Deny,
+                        match events::ask(&AskRequest {
+                            kind,
+                            summary,
+                            detail: Some(detail.to_string()),
+                            form: None,
+                        }) {
+                            Ok(Answer::Allow(_)) => stream::Decision::Allow,
+                            Ok(Answer::AllowAlways) => stream::Decision::AllowAlways,
+                            Ok(Answer::Deny) => stream::Decision::Deny,
                             Err(e) if is_cancelled(&e) => {
                                 cancelled = true;
                                 queue.extend(self.session.cancel().into_iter().rev());
@@ -311,44 +410,20 @@ impl State {
                     let response = if cancelled {
                         stream::QuestionResponse::Cancelled
                     } else {
-                        let wit_qs: Vec<provider_questions::Question> = questions
-                            .into_iter()
-                            .map(|q| provider_questions::Question {
-                                id: q.id,
-                                header: q.header,
-                                question: q.question,
-                                options: q
-                                    .options
-                                    .into_iter()
-                                    .map(|o| provider_questions::QuestionOption {
-                                        label: o.label,
-                                        description: o.description,
-                                    })
-                                    .collect(),
-                                multi_select: q.multi_select,
-                                allow_other: q.allow_other,
-                            })
-                            .collect();
-                        match provider_questions::ask(
-                            &kind,
-                            &summary,
-                            Some(&detail.to_string()),
-                            &wit_qs,
-                        ) {
-                            Ok(provider_questions::Response::Answered(answers)) => {
-                                stream::QuestionResponse::Answered(
-                                    answers
-                                        .into_iter()
-                                        .map(|a| stream::QuestionAnswer {
-                                            question: a.question,
-                                            values: a.values,
-                                        })
-                                        .collect(),
-                                )
+                        let form = questions_to_form(&questions);
+                        match events::ask(&AskRequest {
+                            kind,
+                            summary,
+                            detail: Some(detail.to_string()),
+                            form: Some(form.to_string()),
+                        }) {
+                            Ok(Answer::Allow(Some(raw))) => stream::QuestionResponse::Answered(
+                                parse_form_answers(&questions, &raw),
+                            ),
+                            Ok(Answer::Allow(None) | Answer::AllowAlways) => {
+                                stream::QuestionResponse::Answered(Vec::new())
                             }
-                            Ok(provider_questions::Response::Declined) => {
-                                stream::QuestionResponse::Declined
-                            }
+                            Ok(Answer::Deny) => stream::QuestionResponse::Declined,
                             Err(e) if is_cancelled(&e) => {
                                 cancelled = true;
                                 queue.extend(self.session.cancel().into_iter().rev());
@@ -495,13 +570,13 @@ fn effort_label(level: &str) -> String {
 pub fn codex_model_options(
     supported: &[EffortChoice],
     default_effort: Option<&str>,
-) -> Vec<models::ModelOption> {
+) -> Vec<ModelOption> {
     if supported.is_empty() {
         return Vec::new();
     }
-    let values: Vec<models::OptionValue> = supported
+    let values: Vec<OptionValue> = supported
         .iter()
-        .map(|e| models::OptionValue {
+        .map(|e| OptionValue {
             value: e.value.clone(),
             label: effort_label(&e.value),
             description: e.description.clone(),
@@ -510,7 +585,7 @@ pub fn codex_model_options(
     let default = default_effort
         .filter(|d| supported.iter().any(|e| e.value == *d))
         .map(str::to_owned);
-    vec![models::ModelOption {
+    vec![ModelOption {
         id: "effort".into(),
         label: "Effort".into(),
         kind: Some("effort".into()),
@@ -520,7 +595,7 @@ pub fn codex_model_options(
 }
 
 /// Probes a short-lived `codex app-server --stdio` for its model catalog (`model/list`).
-fn probe_models(cfg: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)>> {
+fn probe_models(cfg: &Config) -> Option<Vec<Model>> {
     let mut client = ProbeClient::spawn(cfg).ok()?;
     let init = match client.initialize() {
         Ok(v) => v,
@@ -583,15 +658,12 @@ fn probe_models(cfg: &Config) -> Option<Vec<(Model, Vec<models::ModelOption>)>> 
                 if can_steer {
                     caps.push("steer".into());
                 }
-                let opts = codex_model_options(&m.supported_efforts, m.default_effort.as_deref());
-                (
-                    Model {
-                        id: m.id,
-                        label: m.label,
-                        capabilities: caps,
-                    },
-                    opts,
-                )
+                Model {
+                    id: m.id,
+                    label: m.label,
+                    capabilities: caps,
+                    options: codex_model_options(&m.supported_efforts, m.default_effort.as_deref()),
+                }
             })
             .collect(),
     )
@@ -609,6 +681,22 @@ impl Plugin for Codex {
             }
         });
     }
+
+    fn handle(method: String, _params: String, ctx: CallContext) -> Result<String, Error> {
+        let read_limits_method = format!(
+            "{}/{}",
+            usage_contract::CONTRACT,
+            usage_contract::METHOD_READ_LIMITS
+        );
+        if method != read_limits_method {
+            return Err(err(ErrorCode::NotFound, format!("no method {method}")));
+        }
+        let provider = ctx
+            .provider
+            .ok_or_else(|| err(ErrorCode::InvalidArgument, "read-limits requires provider"))?;
+        let limits = read_limits(&provider)?;
+        serde_json::to_string(&limits).map_err(|e| err(ErrorCode::Internal, e.to_string()))
+    }
 }
 
 impl Provider for Codex {
@@ -622,18 +710,12 @@ impl Provider for Codex {
                     id: m.id,
                     label: m.label,
                     capabilities: m.capabilities,
+                    options: Vec::new(),
                 })
                 .collect());
         }
         if let Some(probed) = probe_models(&cfg) {
-            let mut out = Vec::with_capacity(probed.len());
-            for (model, opts) in probed {
-                if !opts.is_empty() {
-                    models::set_options(&model.id, &opts)?;
-                }
-                out.push(model);
-            }
-            return Ok(out);
+            return Ok(probed);
         }
         Ok(cfg
             .fallback_models()
@@ -642,12 +724,14 @@ impl Provider for Codex {
                 id: m.id,
                 label: m.label,
                 capabilities: m.capabilities,
+                options: Vec::new(),
             })
             .collect())
     }
 
     fn start_session(provider: ProviderRef, cfg: SessionConfig) -> Result<String, Error> {
         let config = config(&provider)?;
+        let provider_id = format!("{}/{}", provider.plugin, provider.id);
         let mcp = cfg.mcp_server.map(|m| McpServerSpec {
             name: m.name,
             command: m.command,
@@ -669,6 +753,8 @@ impl Provider for Codex {
             secret_env: config.secret_env.clone().into_iter().collect(),
         })?;
         let mut state = State {
+            thread: cfg.thread,
+            provider_id,
             session: Session::new(Options {
                 cwd: cfg.workspace_root,
                 model: (!cfg.model.is_empty()).then_some(cfg.model),
@@ -721,35 +807,33 @@ impl Provider for Codex {
     }
 }
 
-impl provider_usage::LimitsReader for Codex {
-    fn read_limits(provider: ProviderRef) -> Result<Option<provider_usage::Limits>, Error> {
-        let cfg = config(&provider)?;
-        let mut client = ProbeClient::spawn(&cfg)?;
-        let res = (|| -> Result<Option<provider_usage::Limits>, Error> {
-            let _ = client.initialize()?;
-            let acct_resp = client.call("account/read", json!({}))?;
-            let acct_info = match parse_account_response(&acct_resp) {
-                AccountStatus::SignedOut => return Ok(None),
-                AccountStatus::SignedIn(info) => info,
-            };
-            let limits_resp = client.call("account/rateLimits/read", json!({}))?;
-            let Some(limits) = parse_rate_limits_response(&limits_resp, Some(&acct_info)) else {
-                return Ok(None);
-            };
-            Ok(Some(wit_limits(limits)))
-        })();
-        client.close();
-        res
-    }
+fn read_limits(provider: &ProviderRef) -> Result<Option<usage_contract::Limits>, Error> {
+    let cfg = config(provider)?;
+    let mut client = ProbeClient::spawn(&cfg)?;
+    let res = (|| -> Result<Option<usage_contract::Limits>, Error> {
+        let _ = client.initialize()?;
+        let acct_resp = client.call("account/read", json!({}))?;
+        let acct_info = match parse_account_response(&acct_resp) {
+            AccountStatus::SignedOut => return Ok(None),
+            AccountStatus::SignedIn(info) => info,
+        };
+        let limits_resp = client.call("account/rateLimits/read", json!({}))?;
+        let Some(limits) = parse_rate_limits_response(&limits_resp, Some(&acct_info)) else {
+            return Ok(None);
+        };
+        Ok(Some(contract_limits(limits)))
+    })();
+    client.close();
+    res
 }
 
 kumikit_provider::export_provider!(Codex);
-kumikit_provider::export_limits_reader!(Codex);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::stream::{Question, QuestionAnswer, QuestionOption};
 
     #[test]
     fn builds_effort_model_option_with_default_preselected() {
@@ -774,5 +858,59 @@ mod tests {
         assert_eq!(opts[0].default.as_deref(), Some("medium"));
         assert_eq!(opts[0].values[2].label, "Extra high");
         assert_eq!(opts[0].values[0].description.as_deref(), Some("Fast"));
+    }
+
+    #[test]
+    fn questions_map_to_adr_0052_form_and_round_trip_answers() {
+        let qs = vec![
+            Question {
+                id: "mode".into(),
+                header: Some("Mode".into()),
+                question: "Which mode?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Fast".into(),
+                        description: Some("Quick".into()),
+                    },
+                    QuestionOption {
+                        label: "Deep".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+            },
+            Question {
+                id: "note".into(),
+                header: None,
+                question: "Extra context?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: true,
+            },
+        ];
+        let form = questions_to_form(&qs);
+        assert_eq!(form["type"], "object");
+        assert_eq!(form["required"], json!(["mode", "note"]));
+        assert_eq!(form["properties"]["mode"]["title"], "Mode");
+        assert_eq!(form["properties"]["mode"]["oneOf"][0]["const"], "Fast");
+        assert_eq!(form["properties"]["mode"]["x-other"], true);
+        assert_eq!(form["properties"]["note"]["type"], "string");
+        assert!(form["properties"]["note"].get("oneOf").is_none());
+
+        let parsed = parse_form_answers(&qs, r#"{"mode":"Deep","note":"none"}"#);
+        assert_eq!(
+            parsed,
+            vec![
+                QuestionAnswer {
+                    question: "mode".into(),
+                    values: vec!["Deep".into()],
+                },
+                QuestionAnswer {
+                    question: "note".into(),
+                    values: vec!["none".into()],
+                },
+            ]
+        );
     }
 }

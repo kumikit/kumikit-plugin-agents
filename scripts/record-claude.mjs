@@ -147,7 +147,7 @@ try {
   );
   writeFileSync(
     join(recPkg, 'plugin.toml'),
-    `id = "record.claude"\nname = "Claude Recorder"\nversion = "0.1.0"\nkind = ["provider"]\napi = "^0.2"\n[permissions]\nspawn = ["fake-acp-agent"]\ntools = true\n[contributes]\nproviders = [\n${entries.join('\n')}\n]\n`,
+    `id = "record.claude"\nname = "Claude Recorder"\nversion = "0.1.0"\nkind = ["provider"]\napi = "^0.6"\n[permissions]\nspawn = ["fake-acp-agent"]\ntools = true\n[contributes]\nproviders = [\n${entries.join('\n')}\n]\n`,
   );
 
   const socket = join(tmp, 's.sock');
@@ -186,7 +186,7 @@ try {
       c.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
 
-  await call('core.hello', { protocol: '0.9', client: { name: 'claude-recorder', version: '0' } });
+  await call('core.hello', { protocol: '0.25', client: { name: 'claude-recorder', version: '0' } });
   for (const dir of [claudePkg, toolPkg, recPkg]) {
     const { plugin } = await call('plugin.install', { path: dir });
     await call('plugin.enable', { plugin: plugin.id, grant: plugin.requested });

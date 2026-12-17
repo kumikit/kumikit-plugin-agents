@@ -68,4 +68,4 @@ KUMIKIT_DIR=../kumikit node scripts/record-claude.mjs
 
 ## Pin
 
-The SDK dependencies and CI pin one kumikit commit: `sh scripts/pin.sh <commit>`.
+The SDK dependencies and CI pin one kumikit commit and release tag: `sh scripts/pin.sh <commit> [release-tag]`.

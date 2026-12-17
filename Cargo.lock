@@ -120,17 +120,19 @@ dependencies = [
 
 [[package]]
 name = "kumikit-plugin"
-version = "0.1.0"
-source = "git+https://github.com/kumikit/kumikit?rev=46ed418de28d4478445b593390803686d4d4f0e3#46ed418de28d4478445b593390803686d4d4f0e3"
+version = "0.2.0"
+source = "git+https://github.com/kumikit/kumikit?rev=25b2ceee9967fec1e204fde21ba4c4a506380553#25b2ceee9967fec1e204fde21ba4c4a506380553"
 dependencies = [
+ "serde",
+ "serde_json",
  "wasip2",
  "wit-bindgen 0.61.1",
 ]
 
 [[package]]
 name = "kumikit-provider"
-version = "0.1.0"
-source = "git+https://github.com/kumikit/kumikit?rev=46ed418de28d4478445b593390803686d4d4f0e3#46ed418de28d4478445b593390803686d4d4f0e3"
+version = "0.2.0"
+source = "git+https://github.com/kumikit/kumikit?rev=25b2ceee9967fec1e204fde21ba4c4a506380553#25b2ceee9967fec1e204fde21ba4c4a506380553"
 dependencies = [
  "kumikit-plugin",
  "wit-bindgen 0.61.1",
@@ -139,7 +141,7 @@ dependencies = [
 [[package]]
 name = "kumikit-provider-acp"
 version = "0.1.0"
-source = "git+https://github.com/kumikit/kumikit?rev=46ed418de28d4478445b593390803686d4d4f0e3#46ed418de28d4478445b593390803686d4d4f0e3"
+source = "git+https://github.com/kumikit/kumikit?rev=25b2ceee9967fec1e204fde21ba4c4a506380553#25b2ceee9967fec1e204fde21ba4c4a506380553"
 dependencies = [
  "kumikit-provider",
  "serde",
@@ -151,7 +153,6 @@ name = "kumikit-provider-antigravity"
 version = "0.2.0"
 dependencies = [
  "kumikit-plugin",
- "kumikit-provider",
  "serde_json",
 ]
 
