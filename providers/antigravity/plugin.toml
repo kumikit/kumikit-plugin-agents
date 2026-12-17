@@ -6,11 +6,10 @@ description = "Google Antigravity CLI as a Kumikit provider, over its Agent Clie
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
 kind = ["provider"]
-api = "^0.2"
+api = "^0.6"
 
 [runtime]
 wasm = "reader.wasm"
-worlds = ["kumikit:plugin/plugin@0.2.0", "kumikit:usage/reader@0.1.0"]
 
 [permissions]
 spawn = ["agy"]
@@ -18,4 +17,5 @@ spawn = ["agy"]
 tools = true
 
 [contributes]
+contracts = [{ id = "kumikit.usage@1", topics = [], methods = ["read-limits"] }]
 providers = [{ id = "antigravity", name = "Antigravity", icon = "icon.svg", acp = { command = "agy", args = ["acp"] } }]

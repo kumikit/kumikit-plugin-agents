@@ -45,6 +45,8 @@ struct Bins {
     fake_agent: PathBuf,
     acp_dir: PathBuf,
     acp_wasm: PathBuf,
+    usage_dir: PathBuf,
+    usage_wasm: PathBuf,
 }
 
 impl Bins {
@@ -59,6 +61,8 @@ impl Bins {
                 .join(exe("fake-acp-agent")),
             acp_dir: k.join("plugins/provider-acp"),
             acp_wasm: k.join("target/kumikit-test/wasm32-wasip2/release/kumikit_provider_acp.wasm"),
+            usage_dir: k.join("plugins/usage"),
+            usage_wasm: k.join("target/kumikit-test/wasm32-wasip2/release/kumikit_usage.wasm"),
         };
         for f in [&b.kumikit, &b.fake_agent, &b.acp_wasm] {
             assert!(
@@ -262,6 +266,22 @@ impl Core {
                 ("plugin.wasm", &bins.acp_wasm),
             ],
         );
+    }
+
+    fn install_usage_if_available(&mut self, bins: &Bins) -> bool {
+        let manifest = bins.usage_dir.join("plugin.toml");
+        if !manifest.is_file() || !bins.usage_wasm.is_file() {
+            return false;
+        }
+        self.install_files(
+            bins,
+            "usage",
+            &[
+                ("plugin.toml", &manifest),
+                ("plugin.wasm", &bins.usage_wasm),
+            ],
+        );
+        true
     }
 
     /// A provider as published: its manifest, README, icon and optional reader WASM.
@@ -966,6 +986,25 @@ EOF
         .find(|x| x["id"] == "kumikit.provider-antigravity/antigravity")
         .unwrap();
     assert_eq!(entry["readsLimits"], true, "expected readsLimits: {entry}");
+    assert_eq!(entry["backend"], "kumikit.provider-acp", "{entry}");
+
+    let plugins = core.call("plugin.list", json!({}));
+    let agy_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "kumikit.provider-antigravity")
+        .unwrap();
+    let provides = agy_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-antigravity must provide kumikit.usage@1/read-limits: {agy_plugin}"
+    );
 
     let refreshed = core.call(
         "usage.refresh",
@@ -979,6 +1018,35 @@ EOF
     assert_eq!(windows[1]["group"], "Claude and GPT models");
     assert_eq!(windows[1]["label"], "Weekly");
     assert!((windows[1]["usedPercent"].as_f64().unwrap() - 85.0).abs() < 0.1);
+
+    // Also exercise `plugins.call` with the qualified provider id through `kumikit.usage`
+    // when the bundled `usage` plugin is present in KUMIKIT_DIR.
+    if core.install_usage_if_available(&bins) {
+        let limits_topic = "contract:kumikit.usage@1/limits";
+        core.call(
+            "events.subscribe",
+            json!({ "topic": limits_topic, "after": 0 }),
+        );
+        let via_contract = core.call(
+            "kumikit.usage/kumikit.usage@1/refresh",
+            json!({ "provider": "kumikit.provider-antigravity/antigravity" }),
+        );
+        assert_eq!(
+            via_contract["provider"],
+            "kumikit.provider-antigravity/antigravity"
+        );
+        let cwin = via_contract["limits"]["windows"].as_array().unwrap();
+        assert_eq!(cwin.len(), 2, "{via_contract}");
+        assert!((cwin[0]["usedPercent"].as_f64().unwrap() - 26.0).abs() < 0.1);
+        assert!((cwin[1]["usedPercent"].as_f64().unwrap() - 85.0).abs() < 0.1);
+        let bus_ev = core.event(limits_topic, Instant::now() + DEADLINE);
+        assert_eq!(bus_ev["kind"], "bus.message", "{bus_ev}");
+        assert_eq!(bus_ev["data"]["publisher"], "kumikit.usage");
+        assert_eq!(
+            bus_ev["data"]["data"]["provider"],
+            "kumikit.provider-antigravity/antigravity"
+        );
+    }
 
     // 2. Old CLI (1.1.10) stops at the version gate and never runs /usage.
     let old_dir = TempDir::new().unwrap();
