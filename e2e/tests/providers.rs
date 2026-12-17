@@ -425,7 +425,7 @@ fn replay_manifest(p: &Provider, id: &str) -> String {
         ));
     }
     format!(
-        "id = \"{id}\"\nname = \"Replay\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+        "id = \"{id}\"\nname = \"Replay\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
          [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n[contributes]\nproviders = [\n{}\n]\n",
         entries.join("\n")
     )
@@ -718,7 +718,7 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
     std::fs::write(
         &replay_manifest,
         format!(
-            "id = \"test.replay-claude\"\nname = \"Replay Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.replay-claude\"\nname = \"Replay Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\ntools = true\n[contributes]\nproviders = [\n{}\n]\n",
             entries.join("\n")
         ),
@@ -803,7 +803,7 @@ fn claude_provider_and_deepseek_example_run_end_to_end() {
     std::fs::write(
         &steer_manifest,
         format!(
-            "id = \"test.steer-claude\"\nname = \"Steer Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.2\"\n\
+            "id = \"test.steer-claude\"\nname = \"Steer Claude\"\nversion = \"0.1.0\"\nkind = [\"provider\"]\napi = \"^0.6\"\n\
              [permissions]\nspawn = [\"fake-acp-agent\"]\n[contributes]\nproviders = [\n\
                {{ id = \"steer\", name = \"Steer\", claude = {{ command = \"fake-acp-agent\", args = [\"replay\", \"{steer_file}\"] }} }},\n\
              ]\n"

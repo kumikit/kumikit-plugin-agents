@@ -6,7 +6,7 @@ description = "Cursor's agent CLI as a Kumikit provider, over its Agent Client P
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
 kind = ["provider"]
-api = "^0.2"
+api = "^0.6"
 
 [permissions]
 spawn = ["cursor-agent"]

@@ -147,7 +147,7 @@ try {
   );
   writeFileSync(
     join(recPkg, 'plugin.toml'),
-    `id = "record.claude"\nname = "Claude Recorder"\nversion = "0.1.0"\nkind = ["provider"]\napi = "^0.2"\n[permissions]\nspawn = ["fake-acp-agent"]\ntools = true\n[contributes]\nproviders = [\n${entries.join('\n')}\n]\n`,
+    `id = "record.claude"\nname = "Claude Recorder"\nversion = "0.1.0"\nkind = ["provider"]\napi = "^0.6"\n[permissions]\nspawn = ["fake-acp-agent"]\ntools = true\n[contributes]\nproviders = [\n${entries.join('\n')}\n]\n`,
   );
 
   const socket = join(tmp, 's.sock');

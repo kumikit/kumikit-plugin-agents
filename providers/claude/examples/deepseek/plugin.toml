@@ -7,7 +7,7 @@ description = "Runs Claude Code against DeepSeek's Anthropic-compatible API endp
 license = "MIT"
 repository = "https://github.com/kumikit/kumikit-plugin-agents"
 kind = ["provider"]
-api = "^0.2"
+api = "^0.6"
 
 [permissions]
 spawn = ["claude"]
