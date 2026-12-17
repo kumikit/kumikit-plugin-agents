@@ -15,6 +15,6 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-kumikit-provider = { git = "https://github.com/kumikit/kumikit", rev = "46ed418de28d4478445b593390803686d4d4f0e3" }
+kumikit-provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true

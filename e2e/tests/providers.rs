@@ -1261,6 +1261,36 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     );
     assert_eq!(entry["readsLimits"], true, "{entry}");
 
+    let plugins = core.call("plugin.list", json!({}));
+    let codex_plugin = plugins["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "kumikit.provider-codex")
+        .unwrap();
+    let provides = codex_plugin["contracts"]["provides"].as_array().unwrap();
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.usage@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "limits"))
+                && c["methods"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x == "read-limits"))
+        }),
+        "provider-codex must provide kumikit.usage@1: {codex_plugin}"
+    );
+    assert!(
+        provides.iter().any(|c| {
+            c["id"] == "kumikit.agent-commands@1"
+                && c["topics"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "commands"))
+        }),
+        "provider-codex must provide kumikit.agent-commands@1: {codex_plugin}"
+    );
+
     // 2. Discover models with effort option and default preselected, plus steer capability.
     let models = core.call(
         "provider.models",
@@ -1307,6 +1337,16 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert_eq!(created["thread"]["options"]["effort"], "high");
     let thread = created["thread"]["id"].as_str().unwrap().to_owned();
     let topic = format!("thread:{thread}");
+    let limits_topic = "contract:kumikit.usage@1/limits";
+    let cmd_topic = format!("contract:kumikit.agent-commands@1/commands/{ws}");
+    core.call(
+        "events.subscribe",
+        json!({ "topic": limits_topic, "after": 0 }),
+    );
+    core.call(
+        "events.subscribe",
+        json!({ "topic": cmd_topic, "after": 0 }),
+    );
     core.call("events.subscribe", json!({ "topic": topic, "after": 0 }));
     core.call(
         "thread.send",
@@ -1341,10 +1381,6 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert!(saw_file_change, "expected file.changed event: {kinds:?}");
     assert_eq!(final_text, "Ran echo hello.");
     assert!(
-        kinds.contains(&"commands.available".to_owned()),
-        "{kinds:?}"
-    );
-    assert!(
         kinds.contains(&"approval.requested".to_owned()),
         "{kinds:?}"
     );
@@ -1354,12 +1390,27 @@ fn codex_provider_runs_turn_with_approval_models_steering_and_limits_end_to_end(
     assert!(kinds.contains(&"tool.finished".to_owned()), "{kinds:?}");
     assert!(kinds.contains(&"usage".to_owned()), "{kinds:?}");
 
-    // Pushed account/rateLimits/updated replaced the snapshot with 22% / 48%.
-    let limits = core.call(
-        "usage.limits",
-        json!({ "provider": "kumikit.provider-codex/codex" }),
+    // Slash commands published on `contract:kumikit.agent-commands@1/commands/<ws>`.
+    let cmd_ev = core.event(&cmd_topic, deadline);
+    assert_eq!(cmd_ev["kind"], "bus.message", "{cmd_ev}");
+    assert_eq!(cmd_ev["data"]["publisher"], "kumikit.provider-codex");
+    assert_eq!(cmd_ev["data"]["data"]["thread"], thread);
+    assert!(
+        cmd_ev["data"]["data"]["commands"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "expected slash commands: {cmd_ev}"
     );
-    let snap = &limits["providers"][0]["limits"];
+
+    // Pushed account/rateLimits/updated published 22% / 48% on `contract:kumikit.usage@1/limits`.
+    let lim_ev = core.event(limits_topic, deadline);
+    assert_eq!(lim_ev["kind"], "bus.message", "{lim_ev}");
+    assert_eq!(lim_ev["data"]["publisher"], "kumikit.provider-codex");
+    assert_eq!(
+        lim_ev["data"]["data"]["provider"],
+        "kumikit.provider-codex/codex"
+    );
+    let snap = &lim_ev["data"]["data"]["limits"];
     assert_eq!(snap["plan"], "Plus");
     assert!((snap["windows"][0]["usedPercent"].as_f64().unwrap() - 22.0).abs() < 0.1);
 
